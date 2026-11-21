@@ -9666,7 +9666,25 @@ def process_tasks(state):
     yield from service.gradio_generation() if service is not None else _process_tasks(state)
 
 
+def _generation_vram_handoff(gen, send_cmd):
+    from shared.remote_llm.lmstudio_handoff import generation_vram_handoff
+
+    def release_generation_vram():
+        if offloadobj is not None:
+            offloadobj.unload_all()
+        offload.flush_torch_caches()
+
+    return generation_vram_handoff(
+        server_config,
+        should_stop=lambda: gen.get("abort", False) or quitting_app,
+        free_vram=lambda: torch.cuda.mem_get_info()[0] if torch.cuda.is_available() else None,
+        release_generation_vram=release_generation_vram,
+        report=lambda message: send_cmd("status", message),
+    )
+
+
 def _process_tasks(state):
+    from contextlib import ExitStack
     from shared.utils.thread_utils import AsyncStream, async_run_in
 
     gen = get_gen_info(state)
@@ -9709,6 +9727,8 @@ def _process_tasks(state):
     def queue_worker_func():
         nonlocal gpu_acquired
         gen["prompt_no"] = 0
+        handoff = ExitStack()
+        handoff_ready = False
         try:
             while len(queue) > 0 and not quitting_app:
                 if gen.get("queue_paused_for_edit", False):
@@ -9760,7 +9780,9 @@ def _process_tasks(state):
                         filtered_params.setdefault("model_type", "")
                     plugin_data = task.pop('plugin_data', {})
                     gpu_acquired = gpu_acquired or acquire_main_GPU_ressources(state)
-                    if gpu_acquired:
+                    if gpu_acquired and not handoff_ready:
+                        handoff_ready = handoff.enter_context(_generation_vram_handoff(gen, send_cmd))
+                    if gpu_acquired and handoff_ready:
                         success = generate_media(task, send_cmd, plugin_data=plugin_data,  **filtered_params)
                         write_vram_debug_report(save_path, params.get("model_type"))
                         write_ram_debug_report(save_path, params.get("model_type"))
@@ -9800,9 +9822,14 @@ def _process_tasks(state):
             notification_run.fail(str(e))
             send_cmd("error", f"Queue worker crashed: {e}")
         finally:
-            with lock:
-                gen.pop("api_active_queue_task", None)
-            send_cmd("worker_exit", None)
+            try:
+                handoff.close()
+            except Exception as e:
+                send_cmd("error", str(e))
+            finally:
+                with lock:
+                    gen.pop("api_active_queue_task", None)
+                send_cmd("worker_exit", None)
 
     async_run_in("generation", queue_worker_func)
 
@@ -10049,7 +10076,9 @@ def process_tasks_cli(queue, state):
                         filtered_params.setdefault("model_type", "")
                     filtered_params.setdefault("client_id", "")
                     plugin_data = task.get('plugin_data', {})
-                    generate_media(task, send_cmd, plugin_data=plugin_data, **filtered_params)
+                    with _generation_vram_handoff(gen, send_cmd) as ready:
+                        if ready:
+                            generate_media(task, send_cmd, plugin_data=plugin_data, **filtered_params)
                     write_vram_debug_report(save_path, params.get("model_type"))
                     write_ram_debug_report(save_path, params.get("model_type"))
                 except Exception as e:

@@ -556,7 +556,8 @@ class DeepyPrimeTools:
         return str(self._server_instructions or "").strip()
 
     def get_remote_execution_instructions(self) -> str:
-        return (f"wangp_generate and wangp_postprocess wait for their job for up to {REMOTE_JOB_WAIT_S} seconds, or timeout_s when shorter. A job still running then returns status timeout with its job_id and keeps running: "
+        return ("For video generation, pass the final settings to wangp_validate once. If validation succeeds, copy its next_call to submit the same settings. If invalid, correct the reported fields before submitting. "
+                f"wangp_generate and wangp_postprocess wait for their job for up to {REMOTE_JOB_WAIT_S} seconds, or timeout_s when shorter. A job still running then returns status timeout with its job_id and keeps running: "
                 "follow it with wangp_session wait_jobs or get_job, and never submit it again. With wait=false they return the job_id at once, so you can start several jobs and keep working; wangp_toolbox and wangp_plugins accept wait=false too. "
                 "Before your final answer, wait for the jobs whose results you still need and report the rest as running.")
 
@@ -834,7 +835,7 @@ class DeepyPrimeTools:
 
             return call_policy(call_arguments)
         if tool_name == "wangp_generate":
-            return {"pause_runtime": isinstance(call_arguments.get("settings"), (dict, list, str)), "pause_reason": "tool"}
+            return {"pause_runtime": bool(call_arguments.get("validation_id")) or isinstance(call_arguments.get("settings"), (dict, list, str)), "pause_reason": "tool"}
         if tool_name == "wangp_python":
             inner = call_arguments.get("arguments")
             cutout = call_arguments.get("action") == "import_asset" and isinstance(inner, dict) and bool(inner.get("transparent"))
@@ -1077,6 +1078,9 @@ class DeepyPrimeTools:
         signature = (tool_name, json.dumps(arguments, sort_keys=True, default=str)) if failed else None
         repeated = failed and signature == getattr(self, "_last_failed_call", None)
         self._last_failed_call = signature
+        if failed and tool_name == "wangp_generate" and "settings" in arguments and ".model_type must be a non-empty string" in str(result.get("error", "")):
+            result["hint"] = 'Use only the validation_id if these settings already passed wangp_validate. Otherwise fix the selector inside settings: "model_type": "<exact WanGP model ID>" or "template": "<matching WanGP task/template>". Validate the corrected settings before submitting.'
+            return
         if repeated:
             sent = arguments["arguments"] if isinstance(arguments.get("arguments"), dict) else arguments
             result["hint"] = (str(result.get("hint") or "") + f" This call is identical to your previous one, which failed the same way: change the call itself before retrying. It holds only {', '.join(sorted(sent)) or 'nothing'}.").strip()

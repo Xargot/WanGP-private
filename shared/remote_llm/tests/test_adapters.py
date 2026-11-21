@@ -19,7 +19,7 @@ from PIL import Image
 
 from shared.cli_args import parse_wgp_args
 from shared.llm_io import configure_llm_io, get_llm_io_path, log_llm_io
-from shared.deepy.engine import AssistantSessionState, begin_assistant_turn, clear_assistant_session
+from shared.deepy.engine import AssistantSessionState, DeepyZeroTools, begin_assistant_turn, clear_assistant_session
 from shared.deepy.filesystem import FileAccessPolicy
 from shared.gradio import assistant_chat
 from shared.remote_llm.codex_backend import CodexAuthenticationRequired, CodexBackend, _codex_launch_command, _resolve_codex_executable
@@ -208,6 +208,28 @@ class RemoteLLMAdapterTests(unittest.TestCase):
                 self.assertTrue(path.is_file())
             finally:
                 configure_llm_io(None)
+
+    def test_opencode_video_inspection_limits_samples_across_the_full_range(self):
+        for engine, expected_count in (("opencode", 16), ("codex", 30)):
+            with self.subTest(engine=engine):
+                config = {"llm_engines": {"deepy": engine}}
+                tools = DeepyZeroTools({}, lambda: [], lambda *_args: None, session=AssistantSessionState(), get_server_config=lambda: config)
+                inspect = Mock(return_value={"status": "done"})
+                tools.bind_runtime_tools(vision_query_callback=inspect, vision_is_remote=True)
+                video = {"media_id": "video_1", "media_type": "video", "path": "source.mp4"}
+                with (
+                    patch.object(tools, "_sync_recent_media"),
+                    patch.object(tools, "_resolve_media_record_input", return_value=video),
+                    patch("shared.deepy.engine.get_video_info", return_value=(24, 832, 480, 360)),
+                    patch("shared.deepy.engine.deepy_video_tools.get_precise_video_fps", return_value=24),
+                    patch("shared.deepy.engine.deepy_video_tools.resolve_video_frame_no", side_effect=[0, 359]),
+                    patch("shared.deepy.engine.deepy_video_tools.picture_checks", return_value={}),
+                ):
+                    result = tools.inspect_video("video_1", question="What moves?", mid_res_sampling=True)
+                self.assertEqual(result["sample_count"], expected_count)
+                records = inspect.call_args.args[0]
+                self.assertEqual(len(records), expected_count)
+                self.assertEqual((records[0]["frame_no"], records[-1]["frame_no"]), (0, 359))
 
     def test_remote_visual_query_uses_each_video_frame_selector(self):
         backend = Mock()
@@ -1320,6 +1342,94 @@ class RemoteLLMAdapterTests(unittest.TestCase):
                 late = backend.run_turn.call_args.kwargs["call_tool"]("wangp_generate", {})
                 self.assertTrue(late["cancelled"])
                 toolbox.call.assert_called_once()
+
+    def test_repeated_tool_failures_end_remote_turn_without_running_again(self):
+        for engine in ("opencode", "claude", "codex"):
+            with self.subTest(engine=engine):
+                session = AssistantSessionState()
+                backend, toolbox = Mock(), _FakeToolbox()
+                toolbox.call = Mock(return_value={"status": "error", "error": "Missing model_type"})
+                session.remote_backends[engine] = backend
+                user_id, _ = assistant_chat.add_user_message(session, "Make a video")
+                begin_assistant_turn(session, user_id, "Make a video")
+                bad = {"settings": {"prompt": "Ocean", "model_typo": "video"}}
+                reordered = {"settings": {"model_typo": "video", "prompt": "Ocean"}}
+                seen = []
+
+                def repeat(_prompt, *, call_tool, should_stop, **_kwargs):
+                    for arguments in (bad, {"settings": {"prompt": "Forest"}}, reordered, bad):
+                        seen.append(call_tool("wangp_generate", arguments))
+                    self.assertTrue(should_stop())
+                    self.assertTrue(call_tool("wangp_generate", {"settings": {"prompt": "Do not start"}})["cancelled"])
+                    return ""
+
+                backend.run_turn.side_effect = repeat
+                run_remote_deepy_turn({"llm_engines": {"deepy": engine}}, session, "Make a video", "system", toolbox, lambda *_: None)
+                self.assertEqual(toolbox.call.call_count, 3)
+                self.assertEqual(seen[-1]["status"], "interrupted")
+                self.assertIn("same arguments", session.interruption_notice)
+                backend.interrupt.assert_called_once()
+
+    def test_remote_tool_loop_guard_keeps_successful_retries_and_resets_each_turn(self):
+        session = AssistantSessionState()
+        backend, toolbox = Mock(), _FakeToolbox()
+        invalid = {"settings": {"prompt": "Ocean"}}
+        corrected = {"settings": {"prompt": "Ocean", "model_type": "video"}}
+        toolbox.call = Mock(return_value={"status": "done"})
+        toolbox.validate_tool_call = Mock(side_effect=lambda _name, arguments: "Missing model_type" if arguments == invalid else "")
+        session.remote_backends["opencode"] = backend
+
+        def recover(_prompt, *, call_tool, should_stop, **_kwargs):
+            for arguments, status in ((invalid, "error"), (invalid, "error"), (corrected, "done"), (corrected, "done"), (corrected, "done")):
+                self.assertEqual(call_tool("wangp_generate", arguments)["status"], status)
+            self.assertFalse(should_stop())
+            return ""
+
+        backend.run_turn.side_effect = recover
+        for prompt in ("Make a video", "Try again"):
+            user_id, _ = assistant_chat.add_user_message(session, prompt)
+            begin_assistant_turn(session, user_id, prompt)
+            run_remote_deepy_turn({"llm_engines": {"deepy": "opencode"}}, session, prompt, "system", toolbox, lambda *_: None)
+        self.assertEqual(toolbox.call.call_count, 6)
+        backend.interrupt.assert_not_called()
+
+    def test_remote_loop_guard_stops_repeated_provider_rejections(self):
+        session = AssistantSessionState()
+        user_id, _ = assistant_chat.add_user_message(session, "Make a video")
+        begin_assistant_turn(session, user_id, "Make a video")
+        backend = Mock()
+        session.remote_backends["claude"] = backend
+
+        def malformed(_prompt, *, on_event, should_stop, **_kwargs):
+            for _ in range(3):
+                on_event(BackendEvent("tool_request_error", "JSON parse failed", {"name": "mcp__wangp__wangp_generate", "input": {"__unparsedToolInput": {"raw": "{\"settings\":"}}}))
+            self.assertTrue(should_stop())
+            return ""
+
+        backend.run_turn.side_effect = malformed
+        run_remote_deepy_turn({"llm_engines": {"deepy": "claude"}}, session, "Make a video", "system", _FakeToolbox(), lambda *_: None)
+        self.assertIn("same arguments", session.interruption_notice)
+
+    def test_remote_loop_guard_counts_failed_cpu_validation(self):
+        session = AssistantSessionState()
+        user_id, _ = assistant_chat.add_user_message(session, "Make a video")
+        begin_assistant_turn(session, user_id, "Make a video")
+        backend, toolbox = Mock(), _FakeToolbox()
+        toolbox.call = Mock(return_value={"valid": False, "submitted": False, "diagnostics": [{"severity": "error", "message": "Missing model_type"}]})
+        session.remote_backends["opencode"] = backend
+
+        def repeat(_prompt, *, call_tool, should_stop, **_kwargs):
+            settings = {"settings": {"prompt": "Ocean"}}
+            for _ in range(2):
+                self.assertFalse(call_tool("wangp_validate", settings)["valid"])
+            self.assertEqual(call_tool("wangp_validate", settings)["status"], "interrupted")
+            self.assertTrue(should_stop())
+            return ""
+
+        backend.run_turn.side_effect = repeat
+        run_remote_deepy_turn({"llm_engines": {"deepy": "opencode"}}, session, "Make a video", "system", toolbox, lambda *_: None)
+        self.assertEqual(toolbox.call.call_count, 2)
+        self.assertIn("Missing model_type", session.interruption_notice)
 
     def test_remote_deepy_streams_reasoning_and_progress_status(self):
         session = AssistantSessionState()

@@ -7,6 +7,8 @@ import difflib
 import functools
 import json
 import logging
+import secrets
+import threading
 import time
 from itertools import zip_longest
 from pathlib import Path
@@ -1113,7 +1115,12 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
             return present_job(result)
         return present_job({**job.snapshot(event_limit=args.get("event_limit", 0)), **{key: initial[key] for key in ("request_id", "reused") if key in initial}})
 
-    generate_help = (
+    validation_ids_enabled = extended and deepy_help
+    validated_settings = {}
+    validation_lock = threading.Lock()
+    validated_help = ('After wangp_validate succeeds, submit exactly its next_call, for example {"validation_id":"..."}. '
+                      'A retry with the same ID returns the original job. Without an ID, supply settings directly. ') if validation_ids_enabled else ""
+    generate_help = validated_help + (
         "Generate image, video, audio or 3D assets. settings is one flat WanGP settings object, or a list of them for a batch submitted together in order. "
         "Each object needs model_type and the complete prompt (a template supplies model_type), with the other settings beside them; only custom_settings and *_postprocessing_parameters hold objects, and media go directly in fields such as image_start or audio_guide. "
         "Template and media settings can be copied and edited. "
@@ -1123,19 +1130,58 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
     generation_settings = {"type": "object", "properties": {"template": {"type": "string", "description": 'Optional template to start from: "<task>" (such as "gen_video") for its configured default, or "<task>/<template name>". WanGP fills in its settings except its example prompt and alt_prompt; give only the keys you change.'},
                                                             "model_type": {"type": "string", "description": "WanGP model type (from the template when one is named)."}, "prompt": {"type": "string", "description": "Complete prompt text, or exactly @file(\"@documents/prompt.txt\") for a prompt kept in a file."}},
                            "required": ["prompt"], "additionalProperties": True}
+    batch_settings = {"type": "array", "items": {"type": "object"}, "minItems": 1}
+    settings_variants = [generation_settings, batch_settings]
+    if validation_ids_enabled:
+        generation_settings.pop("required")
+        generation_settings["anyOf"] = [{"required": ["template", "prompt"]}, {"required": ["model_type"]},
+                                        {"required": ["base_model_type"]},
+                                        {"required": ["mode"], "properties": {"mode": {"type": "string", "pattern": "^edit_"}}}]
+        generation_settings["anyOf"].extend(
+            {"required": [key], "properties": {key: {"type": "object"}}} for key in ("params", "settings")
+        )
+        batch_settings["items"] = generation_settings
+        settings_variants.append({"type": "object", "required": ["tasks"], "properties": {"tasks": batch_settings}})
     request_properties = {"request_id": {"type": ["string", "null"], "minLength": 1, "maxLength": 200, "description": "Optional retry key: the same key and payload returns the original job, even after a restart; a different payload is rejected."}} if extended else {}
     if extended:
-        @mcp.tool(description="Check generation settings (one generation or a batch), or media + process + parameters for a processor, on the CPU without submitting, downloading or loading anything: sizes, durations, the sliding-window plan, adjustments and diagnostics. detail='full' adds every effective setting and its origin (about 10 KB per task).")
+        validate_help = ('Validate the final settings once. For generation, put the literal key model_type or template beside prompt inside settings. '
+                         'A successful validation returns next_call. Use that ID-only call to submit without retyping or changing the settings. ') if validation_ids_enabled else ""
+        @mcp.tool(description=validate_help + "Check generation settings (one generation or a batch), or media + process + parameters for a processor, on the CPU without submitting, downloading or loading anything: sizes, durations, the sliding-window plan, adjustments and diagnostics. detail='full' adds every effective setting and its origin (about 10 KB per task).")
         def wangp_validate(settings: dict[str, Any] | list[dict[str, Any]] | None = None, media: str | None = None, process: str | None = None, parameters: dict[str, Any] | None = None, detail: Literal["summary", "full"] = "summary") -> dict[str, Any]:
-            return public_media_result(operations["wangp_validate"](expand_templates(settings), media, process, parameters, detail), virtualize=virtualize)
+            expanded = expand_templates(settings)
+            result = public_media_result(operations["wangp_validate"](expanded, media, process, parameters, detail), virtualize=virtualize)
+            if validation_ids_enabled and settings is not None and result.get("valid") is True:
+                validation_id = secrets.token_hex(8)
+                # Keep the template-expanded input immutable; submission still resolves and checks it normally.
+                with validation_lock:
+                    if len(validated_settings) >= 16:
+                        validated_settings.pop(next(iter(validated_settings)))
+                    validated_settings[validation_id] = copy.deepcopy(expanded)
+                return {**result, "validation_id": validation_id, "next_call": {"tool": "wangp_generate", "arguments": {"validation_id": validation_id}}}
+            return result
 
-    generate_parameters = {"type": "object", "properties": {"settings": {"anyOf": [generation_settings, {"type": "array", "items": {"type": "object"}, "minItems": 1}]}, **wait_properties, **request_properties},
+    generate_parameters = {"type": "object", "properties": {"settings": {"anyOf": settings_variants}, **wait_properties, **request_properties},
                            "required": ["settings"], "additionalProperties": False}
+    if validation_ids_enabled:
+        generate_parameters["properties"] = {"validation_id": {"type": "string", "minLength": 1, "description": "Copy exactly from a successful wangp_validate result in this conversation. Omit settings and request_id."},
+                                             **generate_parameters["properties"]}
+        generate_parameters["required"] = []
+        generate_parameters["oneOf"] = [{"required": ["validation_id"]}, {"required": ["settings"]}]
 
     @mcp.tool(description=generate_help)
-    def wangp_generate(settings: dict[str, Any] | list[dict[str, Any]] | None = None, event_limit: int = 0, wait: bool = True, timeout_s: float | None = None, action: str | None = None, arguments: dict[str, Any] | None = None, request_id: str | None = None) -> dict[str, Any]:
+    def wangp_generate(settings: dict[str, Any] | list[dict[str, Any]] | None = None, event_limit: int = 0, wait: bool = True, timeout_s: float | None = None, action: str | None = None, arguments: dict[str, Any] | None = None, request_id: str | None = None, validation_id: str | None = None) -> dict[str, Any]:
         if request_id is not None and not extended:
             raise ValueError("request_id requires MCP v2.1.")
+        if validation_id is not None:
+            if not validation_ids_enabled or any(value is not None for value in (settings, action, arguments, request_id)):
+                raise ValueError("Submit a Deepy validation_id by itself, with optional wait controls. Nothing was submitted.")
+            with validation_lock:
+                settings = copy.deepcopy(validated_settings.get(validation_id))
+            if settings is None:
+                raise ValueError("Unknown validation_id for this conversation. Run wangp_validate and copy its new ID. Nothing was submitted.")
+            request_id = f"deepy-validated-{validation_id}"
+        elif validation_ids_enabled and request_id is not None and request_id.startswith("deepy-validated-"):
+            raise ValueError("Use validation_id, not request_id, to submit a validated request. Nothing was submitted.")
         if settings is None:
             # Earlier v2 clients called {"action": "generate", "arguments": {"source": ...}}; accepted, no longer advertised.
             if action == "generate" and isinstance(arguments, dict) and "source" in arguments:
@@ -1146,7 +1192,8 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         if not wait and not allow_async:
             raise ValueError("wait=false is unavailable: asynchronous execution is disabled. Nothing was submitted.")
         options = {"wait": wait, "timeout_s": timeout_s, "event_limit": event_limit}
-        settings = expand_templates(settings)
+        if validation_id is None:
+            settings = expand_templates(settings)
         response = finish(jobs.once(request_id, {"operation": "generate", "settings": settings}, lambda: operations["wangp_generate"](settings, wait=False, event_limit=event_limit)), options)
         if extended:  # the model's alignment can change the requested size: overlays and anchors should match the generated one
             from .preflight import task_settings
@@ -1391,6 +1438,11 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         toolbox_tool.parameters["properties"].pop("wait")
     for name, parameters in (("wangp_generate", generate_parameters), ("wangp_templates" if extended else "wangp_deepy_templates", template_parameters), ("wangp_list_gallery", gallery_parameters)):
         mcp._tool_manager.get_tool(name).parameters = parameters
+    if validation_ids_enabled:
+        mcp._tool_manager.get_tool("wangp_validate").parameters["properties"]["settings"] = {
+            "anyOf": [*settings_variants, {"type": "null"}],
+            "description": 'Use exactly named fields, for example {"template": "gen_video", "prompt": "..."}.',
+        }
     postprocess_properties = mcp._tool_manager.get_tool("wangp_postprocess").parameters["properties"]
     for key in JOB_CONTROLS:
         postprocess_properties.pop(key)

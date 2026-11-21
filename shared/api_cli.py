@@ -47,8 +47,8 @@ def run_cli_job(session, job: SessionJob, tasks: list[dict[str, Any]]) -> None:
                     console_isatty=session._console_isatty,
                 )
                 try:
-                    with contextlib.redirect_stdout(stdout_capture), contextlib.redirect_stderr(stderr_capture):
-                        _run_tasks_worker(session, runtime.module, tasks, stream, job, task_summary)
+                    with contextlib.redirect_stdout(stdout_capture), contextlib.redirect_stderr(stderr_capture), contextlib.ExitStack() as handoff:
+                        _run_tasks_worker(session, runtime.module, tasks, stream, job, task_summary, handoff)
                 except BaseException as exc:
                     failure = session._make_generation_error(exc, task_index=None, task_id=None, stage="runtime")
                     task_summary["errors"].append(failure)
@@ -119,9 +119,10 @@ def run_cli_job(session, job: SessionJob, tasks: list[dict[str, Any]]) -> None:
         job.events.close()
 
 
-def _run_tasks_worker(session, wgp, tasks: list[dict[str, Any]], stream: AsyncStream, job: SessionJob, task_summary: dict[str, Any]) -> None:
+def _run_tasks_worker(session, wgp, tasks: list[dict[str, Any]], stream: AsyncStream, job: SessionJob, task_summary: dict[str, Any], handoff: contextlib.ExitStack) -> None:
     expected_args = set(inspect.signature(wgp.generate_media).parameters.keys())
     gen = session._state["gen"]
+    handoff_ready = False
     for task_index, task in enumerate(tasks, start=1):
         if job.cancel_requested:
             break
@@ -163,7 +164,10 @@ def _run_tasks_worker(session, wgp, tasks: list[dict[str, Any]], stream: AsyncSt
                     if 'workspace_outputs' in task_summary:
                         wgp.generate_media.prepare_workspace(task, session._state)
                         workspace_counts = session._gallery_counts()
-                    success = wgp.generate_media(task, send_cmd, plugin_data=plugin_data, **filtered_params)
+                    if not handoff_ready:
+                        handoff_ready = handoff.enter_context(wgp._generation_vram_handoff(gen, send_cmd))
+                    if handoff_ready:
+                        success = wgp.generate_media(task, send_cmd, plugin_data=plugin_data, **filtered_params)
                 except BaseException as exc:
                     if not task_errors:
                         task_errors.append(session._make_generation_error(exc, task_index=task_index, task_id=task_id, stage="generation"))

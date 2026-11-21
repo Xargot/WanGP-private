@@ -16,6 +16,7 @@ from shared.deepy import session_store
 from shared.deepy import vision as deepy_vision
 from shared.deepy import video_tools as deepy_video_tools
 from shared.deepy.engine import (
+    AssistantEngine,
     assistant_steering_interrupt_due,
     begin_assistant_pause,
     begin_assistant_action,
@@ -46,6 +47,7 @@ from .usage import build_remote_usage_stats
 REMOTE_HISTORY_MAX_CHARS = 400_000  # a restored conversation travels in one message: Codex refuses more than 1 MiB, and the model needs room left to work
 REMOTE_HISTORY_TOOL_RESULT_CHARS = 1_500
 REMOTE_HISTORY_RECORD = "conversation_history.json"
+REMOTE_TOOL_FAILURE_LIMIT = 2
 
 
 def _send(send_cmd, payload) -> None:
@@ -195,6 +197,26 @@ def run_remote_deepy_turn(server_config: dict[str, Any], session, text: str, sys
     reasoning_block_no = 0
     status_phase = ""
     engine_label = ENGINE_LABELS.get(engine, str(engine or "Remote LLM").strip() or "Remote LLM")
+    failed_calls: dict[tuple[str, str], tuple[int, str]] = {}
+
+    def record_tool_failure(signature: tuple[str, str], error: str) -> int:
+        with session.turn_lock:
+            count = failed_calls.get(signature, (0, ""))[0] + 1
+            failed_calls[signature] = (count, error[:500])
+            return count
+
+    def stop_repeating_tool(name: str, error: str) -> dict[str, Any]:
+        notice = f"Deepy stopped after {name} repeatedly failed with the same arguments. Correct the arguments before retrying."
+        if error:
+            notice += f"\n\nLast tool error\n{error}"
+        with session.turn_lock:
+            if not session.interrupt_requested:
+                if session.current_turn is not None:
+                    session.current_turn["interruption_notice_override"] = notice
+                request_assistant_interrupt(session, "loop_guard")
+                _block_id, payload = assistant_chat.upsert_assistant_content_block(session, assistant_id, None, notice, streaming=False)
+                _send(send_cmd, payload)
+        return {"status": "interrupted", "tool": name, "cancelled": True, "error": notice}
 
     def set_remote_status(phase: str, text: str, kind: str) -> None:
         nonlocal status_phase
@@ -340,6 +362,11 @@ def run_remote_deepy_turn(server_config: dict[str, Any], session, text: str, sys
             result = {"status": "error", "tool": tool_name, "error": event.text or "The remote provider rejected this tool request before execution."}
             _send(send_cmd, assistant_chat.complete_tool_call(session, assistant_id, ui_tool_id, result))
             checkpoint_assistant_turn(session)
+            if tool_name != "remote_tool" or arguments:
+                signature = AssistantEngine._call_signature({"name": tool_name, "arguments": arguments})
+                if record_tool_failure(signature, result["error"]) > REMOTE_TOOL_FAILURE_LIMIT:
+                    stop_repeating_tool(tool_name, result["error"][:500])
+                    return
             set_remote_status("waiting", f"Waiting for {engine_label}...", "loading")
         elif event.kind == "usage":
             stats = build_remote_usage_stats(event.data)
@@ -383,7 +410,24 @@ def run_remote_deepy_turn(server_config: dict[str, Any], session, text: str, sys
             active_calls += 1
         try:
             with tool_turn:
-                return run_tool(name, arguments)
+                signature = AssistantEngine._call_signature({"name": name, "arguments": arguments})
+                with session.turn_lock:
+                    count, last_error = failed_calls.get(signature, (0, ""))
+                if count >= REMOTE_TOOL_FAILURE_LIMIT and not session.interrupt_requested:
+                    return stop_repeating_tool(name, last_error)
+                result = run_tool(name, arguments)
+                if not isinstance(result, dict):
+                    return result
+                invalid_settings = name == "wangp_validate" and result.get("valid") is False
+                if invalid_settings or result.get("status") in {"error", "failed"}:
+                    error = result.get("error")
+                    if not error and invalid_settings:
+                        error = next((item.get("message") for item in result.get("diagnostics", ()) if item.get("severity") == "error"), "")
+                    record_tool_failure(signature, str(error or ""))
+                else:
+                    with session.turn_lock:
+                        failed_calls.pop(signature, None)
+                return result
         finally:
             with tool_calls:
                 active_calls -= 1
