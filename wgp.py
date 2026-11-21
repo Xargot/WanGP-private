@@ -9711,16 +9711,19 @@ def _process_tasks(state):
         gen["prompt_no"] = 0
         try:
             while len(queue) > 0 and not quitting_app:
-                paused_for_edit = False
-                while gen.get("queue_paused_for_edit", False):
-                    if not paused_for_edit:
-                        send_cmd("info", "Queue Paused until Current Task Edition is Done")
-                        send_cmd("status", "Queue paused for editing...")
-                        send_cmd("output", None) 
-                        paused_for_edit = True
-                    time.sleep(0.5)
-                
-                if paused_for_edit:
+                if gen.get("queue_paused_for_edit", False):
+                    send_cmd("info", "Queue Paused until Current Task Edition is Done")
+                    send_cmd("status", "Queue paused for editing...")
+                    send_cmd("output", None)
+                    while queue and gen.get("queue_paused_for_edit", False) and not (quitting_app or gen.get("abort", False)):
+                        time.sleep(0.5)
+
+                    if quitting_app or not queue:
+                        break
+                    if gen.get("abort", False):
+                        gen["abort"] = False
+                        notification_run.interrupt("Queue processing stopped while paused for editing.")
+                        break
                     send_cmd("status", "Resuming queue processing...")
                     send_cmd("output", None)
 

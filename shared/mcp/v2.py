@@ -6,6 +6,7 @@ import copy
 import difflib
 import functools
 import json
+import logging
 import time
 from itertools import zip_longest
 from pathlib import Path
@@ -1148,9 +1149,16 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         settings = expand_templates(settings)
         response = finish(jobs.once(request_id, {"operation": "generate", "settings": settings}, lambda: operations["wangp_generate"](settings, wait=False, event_limit=event_limit)), options)
         if extended:  # the model's alignment can change the requested size: overlays and anchors should match the generated one
-            changes = [canvas_change(item) for item in (settings if isinstance(settings, list) else [settings])]
-            if any(changes):
-                response = {**response, "canvas": changes if isinstance(settings, list) else changes[0]}
+            from .preflight import task_settings
+
+            try:
+                changes = [canvas_change(item) for item in task_settings(settings)]
+            except Exception:
+                logging.getLogger(__name__).exception("Could not calculate canvas details for submitted WanGP job %s", response.get("job_id"))
+            else:
+                if any(changes):
+                    batch = isinstance(settings, list) or "tasks" in settings
+                    response = {**response, "canvas": changes if batch else changes[0]}
         return response
 
     def expand_templates(settings):
@@ -1174,6 +1182,8 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         from shared import resolutions
         from .preflight import effective_settings
 
+        if str(supplied.get("mode") or "").startswith("edit_"):
+            return None
         model_def, effective = effective_settings(session, supplied)
         resolution = effective.get("resolution")
         if not resolution or model_def.get("audio_only") or model_def.get("mesh_outputs"):

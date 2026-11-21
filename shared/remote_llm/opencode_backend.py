@@ -32,6 +32,7 @@ OPENCODE_TOOL_NAMES_INSTRUCTIONS = f"""Tools that these instructions name withou
 OPENCODE_RETRY_LIMIT_S = 300  # a provider retry further away than this (a usage limit) ends the turn with its message
 OPENCODE_TOOL_TIMEOUT_MS = 24 * 3600 * 1000  # OpenCode fails an MCP call after 60 s by default; WanGP bounds job waits itself and scripts and plugin actions can take hours
 OPENCODE_START_TIMEOUT_S = 15
+OPENCODE_STOP_GRACE_S = 2
 # OpenCode 2: its own tools stay off, the WanGP server's are allowed (the last matching rule wins)
 OPENCODE2_PERMISSIONS = [{"action": "*", "resource": "*", "effect": "deny"}, {"action": f"{OPENCODE_MCP_SERVER}_*", "resource": "*", "effect": "allow"}]
 OPENCODE2_TURN_END = {"session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"}
@@ -522,7 +523,7 @@ class OpenCodeBackend:
         def read_events():
             # the stream is closed here, at its next line (a heartbeat every 15 s at most): closed from another thread, the close waits for it
             try:
-                with requests.get(self.base_url + "/api/event", headers={"Accept": "text/event-stream"}, stream=True, timeout=(10, None), auth=self._auth()) as response:
+                with requests.get(self.base_url + "/api/event", headers={"Accept": "text/event-stream"}, stream=True, timeout=(10, 30), auth=self._auth()) as response:
                     response.raise_for_status()
                     response.encoding = "utf-8"
                     # events as they arrive: read by blocks, the small ones (server.connected, the end of the turn) would wait for later traffic
@@ -554,15 +555,22 @@ class OpenCodeBackend:
         step_models: dict[str, dict[str, Any]] = {}
         last_usage: dict[str, Any] = {}
         final_message = last_step = provider_error = failure = ended = ""
+        stop_deadline = None
         try:
             self._request("POST", f"/api/session/{session}/prompt", json=body, timeout=60)
             while not ended:
                 if should_stop() and not self._abort:
                     self.interrupt()
+                if self._abort and stop_deadline is None:
+                    stop_deadline = time.monotonic() + OPENCODE_STOP_GRACE_S
+                if stop_deadline is not None and time.monotonic() >= stop_deadline:
+                    break
                 try:
                     event = event_queue.get(timeout=0.1)
                 except queue.Empty:
                     if stream_closed.is_set():
+                        if self._abort:
+                            break
                         raise RuntimeError("OpenCode's event stream closed before the end of the turn.")
                     continue
                 kind, data = str(event.get("type", "") or ""), dict(event.get("data", {}) or {})
@@ -611,7 +619,7 @@ class OpenCodeBackend:
             raise RuntimeError(f"OpenCode provider: {provider_error}")
         if ended == "session.execution.failed":
             raise RuntimeError(f"OpenCode: {failure or 'the turn failed'}")
-        if ended == "session.execution.interrupted":
+        if not ended or ended == "session.execution.interrupted":
             if not self._abort:
                 raise RuntimeError(f"OpenCode stopped the turn ({failure}).")
             final_message = final_message or last_step  # stopped: what the step had written, as OpenCode 1 answers

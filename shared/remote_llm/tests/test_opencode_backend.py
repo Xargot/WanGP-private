@@ -110,6 +110,46 @@ class OpenCodeBackendTests(unittest.TestCase):
         self.assertEqual(list(OpenCodeBackend._utf8_sse_lines(response)), ["data: I’ll generate café images."])
         self.assertEqual(response.encoding, "utf-8")
 
+    def test_opencode_2_stop_returns_partial_text_without_a_terminal_event(self):
+        backend = OpenCodeBackend({})
+        self.addCleanup(backend.close)
+        backend._api, backend._session_id = 2, "ses_1"
+        calls, events = [], []
+        release, closed = threading.Event(), threading.Event()
+
+        def request(_method, path, **_kwargs):
+            calls.append(path)
+            return {}
+
+        class Events:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                pass
+
+            def raise_for_status(self):
+                pass
+
+            def iter_lines(self, **_kwargs):
+                yield 'data: {"type":"server.connected"}'
+                yield 'data: {"type":"session.step.started","data":{"sessionID":"ses_1","assistantMessageID":"msg_1"}}'
+                yield 'data: {"type":"session.text.delta","data":{"sessionID":"ses_1","assistantMessageID":"msg_1","delta":"Partial reply."}}'
+                release.wait(2)
+                closed.set()
+
+        backend._request = request
+        module = "shared.remote_llm.opencode_backend"
+        try:
+            with patch(f"{module}.requests.get", return_value=Events()), patch(f"{module}.OPENCODE_STOP_GRACE_S", 0.05, create=True):
+                answer = backend._run_turn_v2("go", "", [], events.append, lambda: bool(events))
+            self.assertFalse(closed.is_set())
+        finally:
+            release.set()
+        self.assertEqual(answer, "Partial reply.")
+        self.assertEqual(calls, ["/api/session/ses_1/prompt", "/api/session/ses_1/interrupt"])
+        self.assertEqual([event.text for event in events if event.kind == "commentary_promote"], ["Partial reply."])
+
     def test_stop_aborts_without_reverting_session_history(self):
         backend = OpenCodeBackend({"model_catalog": [{"provider": "openai", "model": "gpt"}]})
         backend._session_id = "session-1"
