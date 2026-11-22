@@ -605,10 +605,16 @@ def _frames_read(metadata, frame_count, target_fps):
     return len(_resample_frame_indices(rate, frame_count, int(frame_count * float(target_fps) / rate) + 2, float(target_fps), 0))
 
 
-def read_frame_count(video_path, target_fps):
-    """How many frames decode_video_frames_ffmpeg gives for a whole video read at target_fps."""
+def read_frame_count(video_path, target_fps, *, start_frame=0, max_frames=None):
+    """Count a whole video or a slice on the same sampling grid as the decoder."""
     metadata = probe_video_stream_metadata(video_path)
-    return _frames_read(metadata, metadata["frame_count"], target_fps)
+    if metadata is None:
+        raise ValueError("Unable to read video frame metadata.")
+    if max_frames is None:
+        return _frames_read(metadata, metadata["frame_count"], target_fps)
+    if max_frames <= 0 or metadata.get("virtual_end_frame") is not None and start_frame >= metadata["frame_count"]:
+        return 0
+    return len(_resample_frame_indices(_read_rate(metadata, target_fps), metadata["frame_count"], max_frames, float(target_fps), start_frame))
 
 
 def virtual_own_frames(video_path, target_fps=None):

@@ -264,6 +264,45 @@ def build_default_window_plan(*, total_frames: int, window_size: int, default_ov
     return windows
 
 
+def generation_window_sizes(model_def, window_size, overlap, discard):
+    step = model_def.get("latent_size", model_def.get("frames_steps", 4))
+    defaults = model_def.get("sliding_window_defaults", {})
+    if window_size:
+        window_size = floor_frame_count(window_size, model_def.get("frames_minimum", 5), step, model_def.get("frames_offset", 1))
+    if overlap and overlap != defaults.get("overlap_default"):
+        overlap_step, overlap_offset = defaults.get("overlap_step", step), defaults.get("overlap_offset", 1)
+        if defaults.get("overlap_rounding") == "nearest":
+            overlap, error = normalize_overlap(overlap, overlap_step, overlap_offset)
+            if error:
+                raise ValueError(error)
+            overlap = min(overlap, defaults.get("overlap_max", overlap))
+        else:
+            overlap = _floor_overlap(overlap, overlap_step, overlap_offset)
+    discard_step = defaults.get("discard_step", step)
+    return window_size, overlap, discard // discard_step * discard_step
+
+
+def default_generation_windows(model_def, *, total_frames, window_size, overlap, discard,
+                               available_overlap, has_source, output_frame_policy, virtual_guide=False):
+    minimum, step = model_def.get("frames_minimum", 5), model_def.get("frames_steps", 4)
+    defaults = model_def.get("sliding_window_defaults", {})
+    offset = model_def.get("frames_offset", 1)
+    if model_def.get("sliding_window"):
+        reuse = min(window_size - model_def.get("latent_size", step), overlap)
+        first_overlap = min(max(1, reuse) if has_source else 1, available_overlap)
+        return build_default_window_plan(
+            total_frames=total_frames, window_size=window_size, default_overlap=reuse,
+            discard_last_frames=discard, minimum=minimum, step=step, frame_offset=offset,
+            overlap_offset=defaults.get("overlap_offset", 1), max_overlap=defaults.get("overlap_max"),
+            first_window_overlap=first_overlap, first_window_available_overlap=available_overlap,
+            initial_shared_frames=int(first_overlap > 0), preserve_exact_output_frames=model_def.get("image_end_frame_position", False),
+            output_frame_policy=output_frame_policy)
+    if virtual_guide:
+        return [resolve_window_geometry(total_frames, 0, 0, minimum, step, frame_offset=offset, output_frame_policy="exact")]
+    return [{"output_frames": total_frames, "overlap_frames": 0, "discard_last_frames": 0,
+             "trim_last_frames": 0, "frame_num": total_frames}]
+
+
 def clone_loras_slists(slists):
     if slists is None:
         return None

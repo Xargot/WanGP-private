@@ -1,8 +1,9 @@
 {
     "model": {
-        "name": "MiniMax H3 Singularity V2 Ref2VA Pruned 20B",
+        "name": "MiniMax H3 Singularity V2 Pruned 20B (Ref2VA)",
         "architecture": "minimax_h3_ref2va_pruned",
         "description": "Generate synchronized video and stereo audio from text, with optional reference images, video, and audio. Pruned 20B Singularity V2 fine-tune, with a smaller download and lower weight memory use than the full 33B release.",
+        "speed_accelerator_profile": "accelerator_profile:minimax_h3_ref2va/Lightx2v Ref2V 4 Steps v0.1.json",
         "URLs": [
             "https://huggingface.co/DeepBeepMeep/MiniMax-H3/resolve/main/Minimax-h3_Singularity_ref2va_v2_pruned_int8_convrot.safetensors"
         ]

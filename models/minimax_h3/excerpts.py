@@ -8,7 +8,7 @@ H3_EXCERPTS_MAX_SECONDS = 15.0
 H3_EXCERPTS_MAX_COUNT = 3
 H3_REFERENCE_MAX_FRAMES = 362  # 17n+5 frames covering 15 s at 24 fps
 
-_EXCERPT = re.compile(r"(\d+(?:\.\d+)?s|\d+)(?:/(\d+(?:\.\d+)?)s?)?", re.IGNORECASE)
+_EXCERPT = re.compile(r"(end|\d+(?:\.\d+)?s|\d+)(?:/(\d+(?:\.\d+)?)s?)?", re.IGNORECASE)
 
 H3_EXCERPT_SETTINGS = [
     {"id": H3_VIDEO_EXCERPTS_SETTING, "name": "Reference Video Excerpt Positions", "label": "Reference Positions from Control Video (frames or seconds, optional /duration, e.g. 3 5.2s/4s 12s)", "type": "text", "default": "", "video_prompt_type": "1"},
@@ -33,10 +33,14 @@ def parse_excerpts(text, fps, media_seconds, label, video_frames=False):
     for token in tokens:
         match = _EXCERPT.fullmatch(token)
         if match is None:
-            raise ValueError(f"{label}: invalid position '{token}'; use a frame number or seconds such as 5s or 3.2s, optionally followed by a duration such as /2.5s")
+            raise ValueError(f"{label}: invalid position '{token}'; use a frame number, seconds such as 5s, or end, optionally followed by a duration such as /2.5s")
         position, duration = match.groups()
-        center = float(position[:-1]) if position[-1] in "sS" else (int(position) - 1) / fps
-        duration = H3_EXCERPT_DEFAULT_SECONDS if duration is None else float(duration)
+        at_end = position.casefold() == "end"
+        center = media_seconds if at_end else float(position[:-1]) if position[-1] in "sS" else (int(position) - 1) / fps
+        if duration is None:
+            duration = min(H3_EXCERPT_DEFAULT_SECONDS, media_seconds) if at_end else H3_EXCERPT_DEFAULT_SECONDS
+        else:
+            duration = float(duration)
         if center > media_seconds:
             raise ValueError(f"{label}: position '{token}' is beyond the end of the media ({media_seconds:.2f}s)")
         if duration < H3_EXCERPT_MIN_SECONDS:
@@ -50,3 +54,24 @@ def parse_excerpts(text, fps, media_seconds, label, video_frames=False):
     if total > H3_EXCERPTS_MAX_SECONDS:
         raise ValueError(f"{label}: excerpts total {total:.2f}s, above the {H3_EXCERPTS_MAX_SECONDS:g}s limit")
     return excerpts
+
+
+def video_excerpt_ranges(path, positions, fps):
+    from shared.utils.utils import get_video_info
+    from shared.utils.video_decode import read_frame_count
+
+    source_fps, _, _, source_frames = get_video_info(path)
+    if not source_fps or not source_frames:
+        raise ValueError("Unable to read the Reference Video.")
+    ranges = []
+    for start, duration in parse_excerpts(positions, fps, source_frames / source_fps, "Reference Positions", video_frames=True):
+        first, count = int(start * fps), round(duration * fps)
+        if read_frame_count(path, fps, start_frame=first, max_frames=count) != count:
+            raise ValueError("A reference excerpt runs past the readable frames. Pick an earlier position or a shorter excerpt.")
+        ranges.append((first, count))
+    return ranges
+
+
+def validate_video_excerpts(inputs, fps):
+    positions = (inputs.get("custom_settings") or {}).get(H3_VIDEO_EXCERPTS_SETTING)
+    return {"reference_excerpt_frames": [count for _, count in video_excerpt_ranges(inputs["video_guide"], positions, fps)]}

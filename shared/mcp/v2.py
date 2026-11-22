@@ -7,6 +7,7 @@ import difflib
 import functools
 import json
 import logging
+import math
 import secrets
 import threading
 import time
@@ -17,7 +18,7 @@ from typing import Any, Literal
 from jsonschema import Draft202012Validator
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.fastmcp.utilities.func_metadata import func_metadata
-from pydantic import ValidationError
+from pydantic import StrictInt, ValidationError
 
 from .paging import PAGE_SIZE, ResultPages, strip_schema_titles
 from .resources import RESOURCE_ALIASES, RESOURCE_DESCRIPTION, WORKFLOWS_URI, guide_index, guide_sections, query_resources, resource_record
@@ -46,6 +47,14 @@ DEEPY_USAGES = {
     "texture_3d": "Texture a mesh of the 3D gallery from a picture of the same object",
     "swap_video": "Replace people or characters in an existing video",
     "edit_video": "Change objects, setting, weather, light or style in an existing video",
+}
+VIDEO_WORKFLOWS = {
+    "text": ("gen_video", "text_to_video", "", ""),
+    "start_frame": ("gen_video", "image_to_video", "image_start", "image"),
+    "continue": ("gen_video", "video_continuation", "video_source", "video"),
+    "image_reference": ("gen_video_with_refs", "reference_images", "image_refs", "image"),
+    "video_reference": ("gen_video_with_refs", "reference_videos", "video_guide", "video"),
+    "speech": ("gen_video_with_speech", "audio_to_video", "audio_guide", "audio"),
 }
 TEMPLATE_ROWS_NOTE = "media_inputs lists the inputs a template's model supports, not the ones it requires."  # task methods are in the workflows guide (wangp://guides/workflows)
 ARGUMENT_ALIASES = {"media": ("media_id", "video_id", "audio_ids"), "media_id": ("video_id", "audio_ids"), "video": ("video_id",), "audio": ("audio_ids", "audio_id"), "audio_id": ("audio_ids",), "image": ("media_id",), "mode": ("transitions",)}  # argument names agents mix up
@@ -391,7 +400,7 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         if deepy_help and not arguments.get("cursor"):
             from shared.deepy.ui_settings import normalize_assistant_tool_ui_settings
             settings = normalize_assistant_tool_ui_settings(**get_toolbox().session.tool_ui_settings)
-            preferences = {"speed": settings["model_speed"], "size": settings["model_size"]}
+            preferences = {"speed": "any" if settings["model_speed"] == "ask" else settings["model_speed"], "size": settings["model_size"]}
         preferences = normalize_preferences({**preferences, **arguments.get("preferences", {})})
         records, metadata = None, None
         if not arguments.get("cursor"):
@@ -1118,6 +1127,19 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
     validation_ids_enabled = extended and deepy_help
     validated_settings = {}
     validation_lock = threading.Lock()
+
+    def validate_generation(expanded, *, media=None, process=None, parameters=None, detail="summary"):
+        return public_media_result(operations["wangp_validate"](expanded, media, process, parameters, detail), virtualize=virtualize)
+
+    def remember_validation(result, expanded):
+        validation_id = secrets.token_hex(8)
+        # Keep the template-expanded input immutable; submission still resolves and checks it normally.
+        with validation_lock:
+            if len(validated_settings) >= 16:
+                validated_settings.pop(next(iter(validated_settings)))
+            validated_settings[validation_id] = copy.deepcopy(expanded)
+        return {**result, "validation_id": validation_id, "next_call": {"tool": "wangp_generate", "arguments": {"validation_id": validation_id}}}
+
     validated_help = ('After wangp_validate succeeds, submit exactly its next_call, for example {"validation_id":"..."}. '
                       'A retry with the same ID returns the original job. Without an ID, supply settings directly. ') if validation_ids_enabled else ""
     generate_help = validated_help + (
@@ -1149,16 +1171,218 @@ def register_v2(mcp, session, operations, jobs, policy, get_toolbox, *, download
         @mcp.tool(description=validate_help + "Check generation settings (one generation or a batch), or media + process + parameters for a processor, on the CPU without submitting, downloading or loading anything: sizes, durations, the sliding-window plan, adjustments and diagnostics. detail='full' adds every effective setting and its origin (about 10 KB per task).")
         def wangp_validate(settings: dict[str, Any] | list[dict[str, Any]] | None = None, media: str | None = None, process: str | None = None, parameters: dict[str, Any] | None = None, detail: Literal["summary", "full"] = "summary") -> dict[str, Any]:
             expanded = expand_templates(settings)
-            result = public_media_result(operations["wangp_validate"](expanded, media, process, parameters, detail), virtualize=virtualize)
+            result = validate_generation(expanded, media=media, process=process, parameters=parameters, detail=detail)
             if validation_ids_enabled and settings is not None and result.get("valid") is True:
-                validation_id = secrets.token_hex(8)
-                # Keep the template-expanded input immutable; submission still resolves and checks it normally.
-                with validation_lock:
-                    if len(validated_settings) >= 16:
-                        validated_settings.pop(next(iter(validated_settings)))
-                    validated_settings[validation_id] = copy.deepcopy(expanded)
-                return {**result, "validation_id": validation_id, "next_call": {"tool": "wangp_generate", "arguments": {"validation_id": validation_id}}}
+                return remember_validation(result, expanded)
             return result
+
+    if validation_ids_enabled:
+        @mcp.tool()
+        def wangp_prepare_video(prompt: str, workflow: Literal["text", "start_frame", "continue", "image_reference", "video_reference", "speech"] = "text", media: str | list[str] | None = None, duration: str | StrictInt | None = None, resolution: str | None = None, model: str | None = None, template: str | None = None, require_audio: bool = False, priority: Literal["speed", "balanced", "quality"] | None = None, family: str | None = None, reference_video: str | None = None, fps: float | None = None) -> dict[str, Any]:
+            """Validate a video plan on CPU. media is a Gallery ID or authorized path (list only for image_reference). For continue, media is the clip to extend; optionally use reference_video='source' for a reference from its end, or pass a separate video reference. Continuation retains source audio; set require_audio for generated sound in the extension. For speech, media is the supplied audio. Duration is '10s' or frames. Specify priority for a requested Speed, Balanced, or Quality choice. family restricts automatic selection to a registered family; model and template name an exact choice. On success submit next_call."""
+            from shared import resolutions
+            from shared.api import _SECONDS_FRAME_COUNT_RE, _declared_choice_values, _has_media_setting, apply_media_flag_defaults
+            from shared.deepy.ui_settings import normalize_assistant_tool_ui_settings
+            from shared.model_selection import GENERATION_PRIORITIES, rank_video_candidates
+
+            def failure(field, error, hint):
+                return {"valid": False, "submitted": False, "field": field, "error": error, "hint": hint}
+
+            task, capability, media_field, media_kind = VIDEO_WORKFLOWS[workflow]
+            if not prompt.strip():
+                return failure("prompt", "A video prompt is required.", "Pass the complete shot prompt.")
+            if (not media_field and media is not None) or (media_field and (
+                not media or isinstance(media, list) and (workflow != "image_reference" or any(not item.strip() for item in media))
+                or isinstance(media, str) and not media.strip()
+            )):
+                return failure("media", f"The {workflow} workflow has an invalid media input.",
+                               f"Pass {'a ' + media_kind + ' Gallery ID or path' if media_field else 'workflow matching the supplied media, or omit media for text'}.")
+            if sum(value is not None for value in (model, template, family)) > 1:
+                return failure("model", "Choose a model, a template, or a family.", "Keep the requested selector.")
+            if model is not None and not model.strip():
+                return failure("model", "The model name is empty.", "Omit model to let WanGP choose, or pass the requested model's exact name or ID.")
+            if family is not None and not family.strip():
+                return failure("family", "The model family is empty.", "Use the registry's family name or ID.")
+            if reference_video is not None and (workflow != "continue" or not reference_video.strip()):
+                return failure("reference_video", "An additional video reference requires the continue workflow.", "Use 'source' for the source clip's tail or pass a separate video reference.")
+            if fps is not None and (not math.isfinite(fps) or fps <= 0):
+                return failure("fps", "FPS must be a positive number.", "Use the requested output frame rate.")
+            if duration is not None:
+                seconds = _SECONDS_FRAME_COUNT_RE.fullmatch(duration) if isinstance(duration, str) else None
+                if not (type(duration) is int and duration > 0 or seconds and 0 < float(seconds[1]) < math.inf):
+                    return failure("duration", "Invalid video duration.", "Use a positive frame count or a string like '10s'.")
+            if resolution is not None:
+                try:
+                    resolutions.parse_resolution(resolution)
+                except (TypeError, ValueError):
+                    return failure("resolution", "Invalid video resolution.", "Use exact dimensions such as '1280x720'.")
+
+            selected_field = "template" if template is not None else "model" if model is not None else "family" if family is not None else "workflow"
+            overrides = {"prompt": prompt, **({"video_length": duration} if duration is not None else {}), **({"resolution": resolution} if resolution is not None else {})}
+            if fps is not None:
+                overrides["force_fps"] = str(fps)
+            if media_field:
+                overrides[media_field] = [media] if workflow == "image_reference" and isinstance(media, str) else media
+            source_reference = reference_video is not None and reference_video in ("source", media)
+            if reference_video is not None:
+                overrides["video_guide"] = media if source_reference else reference_video
+
+            def supports_workflow(record):
+                capabilities = record["capabilities"]
+                return ("video" in record["main_output"] and capabilities.get(capability)
+                        and (not require_audio or capabilities.get("audio_output"))
+                        and (reference_video is None or capabilities.get("reference_videos")))
+
+            def settings_for(record, base, *, accelerator=False):
+                if not supports_workflow(record):
+                    return None
+                model_type = record["model_type"]
+                model_def = session.get_model_def(model_type)
+                settings = {**base, **overrides, "model_type": model_type}
+                if settings.get("image_mode") or str(settings.get("mode") or "").startswith("edit_"):
+                    return None
+                if any(_has_media_setting(settings.get(key)) for key in core._MCP_MEDIA_SETTING_KEYS - overrides.keys()):
+                    return None  # a configured template must not silently supply a different attachment or role
+                if workflow in {"start_frame", "continue"}:
+                    flags = str(settings.get("image_prompt_type") or "")
+                    settings["image_prompt_type"] = flags.translate(str.maketrans("", "", "SVLE"))
+                if workflow == "video_reference" or reference_video is not None:
+                    choices = [value for key in ("guide_custom_choices", "guide_preprocessing", "custom_video_selection")
+                               for value in _declared_choice_values(model_def.get(key))
+                               if "V" in value and "-" in value and not set(value) & {"+", "*", "1"}]
+                    excerpt = model_def.get("source_reference_excerpt") if source_reference else None
+                    if excerpt:
+                        settings["video_prompt_type"] = excerpt["video_prompt_type"]
+                        settings["custom_settings"] = {**(settings.get("custom_settings") or {}), **excerpt["custom_settings"]}
+                    elif source_reference or not choices:
+                        return None
+                    elif settings.get("video_prompt_type") not in choices:
+                        settings["video_prompt_type"] = choices[0]
+                if workflow == "speech":
+                    choices = _declared_choice_values(model_def.get("audio_prompt_type_sources"))
+                    mode = next((value for value in choices if "A" in value and "S" in value and not set(value) & {"B", "D", "K"}), None)
+                    if mode is None and not model_def.get("output_audio_is_input_audio"):
+                        return None
+                    if mode is not None:
+                        settings["audio_prompt_type"] = mode
+                apply_media_flag_defaults(settings, model_def)
+                if settings.get("resolution"):
+                    try:
+                        canvas = resolutions.assess_resolution(model_def, settings["resolution"], settings.get("guidance_phases", 1), settings.get("video_prompt_type", ""))
+                        if template is None and not accelerator:
+                            settings.update(canvas.get("settings", {}))
+                        resolutions.validate_agent_resolution(model_def, settings["resolution"], settings.get("guidance_phases", 1), settings.get("video_prompt_type", ""))
+                    except ValueError:
+                        if model is not None or template is not None:
+                            raise
+                        return None
+                return settings
+
+            ui = normalize_assistant_tool_ui_settings(**get_toolbox().session.tool_ui_settings)
+            automatic = model is None and template is None
+            if automatic and priority is None and ui["model_speed"] == "ask":
+                return {**failure("priority", "Choose Speed, Balanced, or Quality before preparing this render.",
+                                  "Ask the user once and pass their choice as priority."), "choices": list(GENERATION_PRIORITIES)}
+            selected_priority = priority or next((key for key, value in GENERATION_PRIORITIES.items() if value == ui["model_speed"]), "balanced")
+            first_failure = None
+            expected_media = {media_field: media_kind, "video_guide": "video"}
+
+            def check(settings, reason, template_name=None, profile_id=None):
+                if settings is None:
+                    return None
+                selection = {"model_type": settings["model_type"], "workflow": workflow, "priority": selected_priority, "reason": reason}
+                if template_name:
+                    selection["template"] = template_name
+                if profile_id:
+                    selection["profile"] = profile_id
+                result = {**validate_generation(settings), "selection": selection}
+                for report in result.get("tasks", ()):
+                    if automatic and (report.get("availability", {}).get("available") is False or report.get("downloadable_loras")):
+                        return {**result, **failure("model", "This workflow needs a model or accelerator download.", "Use an installed candidate or approve the download separately.")}
+                    for item in report.get("inputs", ()):
+                        expected = expected_media.get(item["role"])
+                        if expected and item["media_type"] != expected:
+                            return {**result, **failure("media" if item["role"] == media_field else "reference_video", f"The {workflow} workflow requires {expected} media.", f"Choose a {expected} from the Gallery.")}
+                if not result["valid"]:
+                    error = next((item["message"] for item in result.get("diagnostics", ()) if item.get("severity") == "error"), "Check the validation diagnostics.")
+                    return {**result, "error": error, "hint": "Correct the reported field once. Ask the user if a required input or constraint must change."}
+                return remember_validation(result, settings)
+
+            try:
+                if template is not None or automatic and family is None and selected_priority == "balanced":
+                    template_task, _, template_name = (template if template is not None else task).partition("/")
+                    if template_task not in {entry[0] for entry in VIDEO_WORKFLOWS.values()}:
+                        return failure("template", "Choose a video generation template.", "Use wangp_templates to find its task/name.")
+                    ref = f"{template_task}/{template_name or 'default'}"
+                    base = expand_templates({"template": ref, "prompt": prompt})
+                    record = session.get_model_metadata(base["model_type"])
+                    result = check(settings_for(record, base) if record else None, "Requested template" if template else "Configured default", template_name=ref)
+                    if result and (result["valid"] or template is not None):
+                        return result
+                    first_failure = result
+                if template is None:
+                    if model is not None:
+                        name = model.strip()
+                        exact = session.get_model_metadata(name)
+                        if exact is not None:
+                            candidates = [exact]
+                        else:
+                            from shared.deepy.model_names import match_models
+
+                            records = session.list_model_metadata()
+                            candidates = [item for item in records if item["name"].casefold() == name.casefold()]
+                            if not candidates:
+                                matches, complete = match_models(name, records)
+                                candidates = matches if complete else []
+                        if len(candidates) != 1:
+                            return failure("model", f"Model name {model!r} is unknown or ambiguous.", "Use wangp_models once to get the exact model ID.")
+                    else:
+                        filters = {"family": family.strip()} if family is not None else {}
+                        records = session.list_model_metadata(main_output="video", include_selection=True, **filters)
+                        candidates = rank_video_candidates((record for record in records if supports_workflow(record)), selected_priority, ui["model_size"])
+                    properties = core._deepy_general_properties(session)
+                    for record in candidates:
+                        if not supports_workflow(record):
+                            continue
+                        model_type = record["model_type"]
+                        defaults = hide_enhancer(core._deepy_task_settings(session, session.get_default_settings(model_type), model_type))
+                        base = defaults if properties["use_template_properties"] else core._apply_deepy_general_properties(task, defaults, properties)
+                        reason = "Requested model" if model else "Compatible with the requested workflow"
+                        required_profile = session.get_model_def(model_type).get("speed_accelerator_profile") if selected_priority == "speed" else None
+                        profile_id = required_profile
+                        if required_profile:
+                            profile = operations["wangp_model_settings"](model_type, required_profile)
+                            if profile["type"] != "accelerator profile":
+                                raise ValueError(f"The Speed profile for {model_type} is not an accelerator profile.")
+                            profile_settings = hide_enhancer(profile["content"])
+                        elif automatic and selected_priority != "quality" and record.get("accelerated") == "profiles":
+                            profiles = wangp_model(model_type, action="profiles")
+                            profile_id = next((entry["id"] for entry in profiles["profiles"] if entry.get("recommended")), None)
+                            profile_settings = profiles.get("recommended_settings")
+                        if profile_id:
+                            accelerated = {**defaults, **profile_settings}
+                            if not properties["use_template_properties"]:
+                                accelerated = core._apply_deepy_general_properties(task, accelerated, properties)
+                            result = check(settings_for(record, accelerated, accelerator=True), reason, profile_id=profile_id)
+                            if result and result["valid"]:
+                                return result
+                            if required_profile:
+                                result = result or failure("priority", f"The Speed profile for {model_type} is incompatible with this request.",
+                                                           "Adjust the requested inputs, or choose Balanced or Quality for the standard settings.")
+                                if not automatic:
+                                    return result
+                                first_failure = first_failure or result
+                                continue
+                            first_failure = first_failure or result
+                        result = check(settings_for(record, base), reason)
+                        if result and (result["valid"] or not automatic):
+                            return result
+                        first_failure = first_failure or result
+            except (TypeError, ValueError) as error:
+                return failure(selected_field, str(error), "Correct the reported requirement or ask the user which constraint can change.")
+            requirements = f"workflow {workflow}" + (" with a video reference" if reference_video is not None else "") + (f" at {resolution}" if resolution else "") + (" with generated audio" if require_audio else "")
+            return first_failure or failure(selected_field, f"No compatible {selected_field} choice for {requirements}.",
+                                            f"Keep the {workflow} media roles. Check the model choice or ask which requirement may change.")
 
     generate_parameters = {"type": "object", "properties": {"settings": {"anyOf": settings_variants}, **wait_properties, **request_properties},
                            "required": ["settings"], "additionalProperties": False}

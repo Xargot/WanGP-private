@@ -24,7 +24,7 @@ from shared.llm_io import llm_io_enabled, log_llm_io, media_descriptor
 from .base import BackendEvent, EventCallback, StopCallback, ToolCallback
 from .usage import opencode_usage_data
 from shared.mcp.bridge import MCPHttpBridge, build_tool_proxy
-from .lmstudio_handoff import lmstudio_inference
+from .lmstudio_handoff import lmstudio_inference, loaded_context_window
 
 
 OPENCODE_PROGRESS_INSTRUCTIONS = """For work with multiple meaningful steps, send concise user-facing progress updates as short text messages before and between tool calls. Keep progress updates separate from the final answer, and do not reveal hidden reasoning."""
@@ -34,6 +34,7 @@ OPENCODE_RETRY_LIMIT_S = 300  # a provider retry further away than this (a usage
 OPENCODE_TOOL_TIMEOUT_MS = 24 * 3600 * 1000  # OpenCode fails an MCP call after 60 s by default; WanGP bounds job waits itself and scripts and plugin actions can take hours
 OPENCODE_START_TIMEOUT_S = 15
 OPENCODE_STOP_GRACE_S = 2
+LMSTUDIO_CONTEXT_CACHE_S = 5
 OPENCODE2_TURN_END = {"session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"}
 
 
@@ -106,6 +107,7 @@ class OpenCodeBackend:
         self._bridge: MCPHttpBridge | None = None
         self._call_tool: ToolCallback | None = None
         self._model_catalog = list(self.profile.get("model_catalog", []) or [])
+        self._lmstudio_context = ("", 0.0, 0)  # model id, next refresh, loaded context
         self._temp_dir = tempfile.TemporaryDirectory(prefix="wangp-opencode-", ignore_cleanup_errors=True)
 
     def _auth(self, api: int | None = None):
@@ -290,8 +292,8 @@ class OpenCodeBackend:
 
     def _context_window(self, info: dict[str, Any] | None = None) -> int:
         info = info if isinstance(info, dict) else {}
-        provider = str(info.get("providerID", self.profile.get("provider", "")) or "").strip()
-        model = str(info.get("modelID", self.profile.get("model", "")) or "").strip()
+        provider = str(info.get("providerID") or self.profile.get("provider") or "").strip()
+        model = str(info.get("modelID") or self.profile.get("model") or "").strip()
         for entry in self._model_catalog:
             if isinstance(entry, dict) and entry.get("provider") == provider and entry.get("model") == model:
                 try:
@@ -313,6 +315,17 @@ class OpenCodeBackend:
         except (TypeError, ValueError):
             usage["context_tokens"] = usage["total_tokens"]
         usage["context_window"] = self._context_window(info)
+        if (info.get("providerID") or self.profile.get("provider")) == "lmstudio":
+            model = str(info.get("modelID") or self.profile.get("model") or "").strip()
+            now = time.monotonic()
+            cached_model, refresh_at, loaded = self._lmstudio_context
+            if model != cached_model or now >= refresh_at:
+                loaded = loaded_context_window(self, model)
+                self._lmstudio_context = (model, now + LMSTUDIO_CONTEXT_CACHE_S, loaded)
+            if loaded:
+                usage["context_window"] = loaded
+            else:
+                usage["context_window_is_model_limit"] = True
         return usage
 
     @staticmethod

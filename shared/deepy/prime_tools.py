@@ -556,7 +556,8 @@ class DeepyPrimeTools:
         return str(self._server_instructions or "").strip()
 
     def get_remote_execution_instructions(self) -> str:
-        return ("For video generation, pass the final settings to wangp_validate once. If validation succeeds, copy its next_call to submit the same settings. If invalid, correct the reported fields before submitting. "
+        return ("For a standard video, use wangp_prepare_video. For advanced video settings or batches, use wangp_validate. If valid, copy next_call and submit only its validation_id. "
+                "If invalid, correct the reported field once. Ask the user when media or a choice is missing. Stop if the same problem persists. "
                 f"wangp_generate and wangp_postprocess wait for their job for up to {REMOTE_JOB_WAIT_S} seconds, or timeout_s when shorter. A job still running then returns status timeout with its job_id and keeps running: "
                 "follow it with wangp_session wait_jobs or get_job, and never submit it again. With wait=false they return the job_id at once, so you can start several jobs and keep working; wangp_toolbox and wangp_plugins accept wait=false too. "
                 "Before your final answer, wait for the jobs whose results you still need and report the rest as running.")
@@ -569,7 +570,9 @@ class DeepyPrimeTools:
         if signature == self.assistant_session.model_selection_runtime_signature:
             return ""
         self.assistant_session.model_selection_runtime_signature = signature
-        return f"Current model selection preferences: speed={settings['model_speed']}, size={settings['model_size']}. These replace earlier standing preferences. Model search applies them automatically; explicit user choices still win and configured templates remain the normal choice."
+        priority = {"fast": "speed", "any": "balanced", "standard": "quality", "ask": "ask each time"}[settings["model_speed"]]
+        search_speed = "any" if settings["model_speed"] == "ask" else settings["model_speed"]
+        return f"Current Generation Priority is {priority}. Model search preferences are speed={search_speed} and size={settings['model_size']}. Keep explicit choices. Video preparation uses the saved priority unless the user requests a different priority for that render."
 
     def get_system_context(self) -> str:
         from shared.deepy import ui_settings as deepy_ui_settings
@@ -1079,7 +1082,7 @@ class DeepyPrimeTools:
         repeated = failed and signature == getattr(self, "_last_failed_call", None)
         self._last_failed_call = signature
         if failed and tool_name == "wangp_generate" and "settings" in arguments and ".model_type must be a non-empty string" in str(result.get("error", "")):
-            result["hint"] = 'Use only the validation_id if these settings already passed wangp_validate. Otherwise fix the selector inside settings: "model_type": "<exact WanGP model ID>" or "template": "<matching WanGP task/template>". Validate the corrected settings before submitting.'
+            result["hint"] = 'If the video already passed preparation or validation, submit only its validation_id. For a standard video, pass the prompt and workflow to wangp_prepare_video. For advanced settings, supply the exact model_type or template key inside settings, then run wangp_validate.'
             return
         if repeated:
             sent = arguments["arguments"] if isinstance(arguments.get("arguments"), dict) else arguments

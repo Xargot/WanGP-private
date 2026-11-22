@@ -1431,6 +1431,60 @@ class RemoteLLMAdapterTests(unittest.TestCase):
         self.assertEqual(toolbox.call.call_count, 2)
         self.assertIn("Missing model_type", session.interruption_notice)
 
+    def test_remote_loop_guard_bounds_changed_video_attempts_and_guides_the_model(self):
+        session = AssistantSessionState()
+        user_id, _ = assistant_chat.add_user_message(session, "Continue a video")
+        begin_assistant_turn(session, user_id, "Continue a video")
+        backend, toolbox = Mock(), _FakeToolbox()
+        session.remote_backends["opencode"] = backend
+        toolbox.call = Mock(return_value={"valid": False, "submitted": False, "diagnostics": [{"severity": "error", "message": "media is missing"}]})
+
+        def repeat(_prompt, *, call_tool, should_stop, **_kwargs):
+            for index in range(4):
+                tool = "wangp_prepare_video" if index % 2 == 0 else "wangp_validate"
+                result = call_tool(tool, {"prompt": f"Changed prompt {index}"})
+                self.assertIn("media is missing", result["hint"])
+            result = call_tool("wangp_prepare_video", {"prompt": "Changed again"})
+            self.assertEqual(result["status"], "interrupted")
+            self.assertTrue(should_stop())
+            return ""
+
+        backend.run_turn.side_effect = repeat
+        run_remote_deepy_turn({"llm_engines": {"deepy": "opencode"}}, session, "Continue a video", "system", toolbox, lambda *_: None)
+        self.assertEqual(toolbox.call.call_count, 4)
+        self.assertIn("media is missing", session.interruption_notice)
+
+    def test_remote_video_recovery_allows_a_corrected_call_and_keeps_submission_budget(self):
+        session = AssistantSessionState()
+        user_id, _ = assistant_chat.add_user_message(session, "Continue a video")
+        begin_assistant_turn(session, user_id, "Continue a video")
+        backend, toolbox = Mock(), _FakeToolbox()
+        session.remote_backends["opencode"] = backend
+
+        def tool_result(name, arguments):
+            if name == "wangp_generate":
+                return {"status": "error", "error": "Unknown validation_id"}
+            return {"valid": bool(arguments.get("media")), "submitted": False}
+
+        toolbox.call = Mock(side_effect=tool_result)
+
+        def recover(_prompt, *, call_tool, should_stop, **_kwargs):
+            for index in range(3):
+                self.assertFalse(call_tool("wangp_prepare_video", {"prompt": str(index)})["valid"])
+            self.assertTrue(call_tool("wangp_prepare_video", {"prompt": "Fixed", "media": "visual:123"})["valid"])
+            self.assertFalse(call_tool("wangp_prepare_video", {"prompt": "New request"})["valid"])
+            for index in range(4):
+                self.assertIn("validation_id", call_tool("wangp_generate", {"validation_id": str(index)})["hint"])
+                self.assertTrue(call_tool("wangp_prepare_video", {"prompt": "Valid", "media": "visual:123"})["valid"])
+            self.assertFalse(should_stop())
+            self.assertTrue(call_tool("wangp_generate", {"validation_id": "different"})["cancelled"])
+            self.assertTrue(should_stop())
+            return ""
+
+        backend.run_turn.side_effect = recover
+        run_remote_deepy_turn({"llm_engines": {"deepy": "opencode"}}, session, "Continue a video", "system", toolbox, lambda *_: None)
+        self.assertEqual(sum(call.args[0] == "wangp_generate" for call in toolbox.call.call_args_list), 4)
+
     def test_remote_deepy_streams_reasoning_and_progress_status(self):
         session = AssistantSessionState()
         user_id, _event = assistant_chat.add_user_message(session, "compare products")

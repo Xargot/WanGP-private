@@ -1,11 +1,16 @@
 # Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 """Native Gradio workspace viewer routes; not mounted by standalone Deepy."""
+import os
+import shutil
+import subprocess
+import sys
+from ipaddress import ip_address
 from typing import Literal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from fastapi import File, HTTPException, Query, Response, UploadFile
-from pydantic import BaseModel, Field, StrictBool, StrictInt
+from fastapi import File, HTTPException, Query, Request, Response, UploadFile
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 from starlette.concurrency import run_in_threadpool
 
 from shared.deepy.gallery import _AUDIO_EXTENSIONS, _IMAGE_EXTENSIONS, _VIDEO_EXTENSIONS
@@ -25,7 +30,7 @@ class ViewerAction(BaseModel):
     edge: Literal['start'] | None = None
     target: str | None = None
     name: str = ''
-    confirmed: bool = False
+    confirmed: StrictBool = False
 
 
 class ViewerPage(BaseModel):
@@ -52,8 +57,66 @@ class ViewerMigration(BaseModel):
     confirmed: StrictBool = False
 
 
+class ViewerNativeFiles(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    workspace: str
+    action: Literal['open', 'reveal']
+    source: GallerySourceId | None = None
+    key: str | None = None
+
+
+def local_file_manager_client(request):
+    # A forwarded request may arrive from a loopback proxy. The browser's
+    # authority must also be local, including on installations with LAN access.
+    if request.client is None or any(name == 'forwarded' or name == 'via' or name.startswith('x-forwarded-') for name in request.headers):
+        return False
+    try:
+        peer = ip_address(request.client.host)
+        host = request.url.hostname
+        if not peer.is_loopback or not (host == 'localhost' or ip_address(host).is_loopback):
+            return False
+    except ValueError:
+        return False
+    return request.method == 'GET' or (
+        request.headers.get('origin') == f'{request.url.scheme}://{request.url.netloc}'
+        and request.headers.get('sec-fetch-site', 'same-origin') == 'same-origin'
+    )
+
+
+def open_file_manager(path, *, reveal):
+    if sys.platform == 'win32':
+        if reveal:
+            subprocess.Popen([str(Path(os.environ['WINDIR']) / 'explorer.exe'), '/select,', str(path)])
+        else:
+            os.startfile(path, 'explore')
+    elif sys.platform == 'darwin':
+        subprocess.Popen(['/usr/bin/open', *(['-R'] if reveal else []), str(path)])
+    else:
+        subprocess.Popen(['xdg-open', str(path.parent if reveal else path)])
+
+
 def mount_workspace_viewer(app, service):
     viewer = service.workspace_viewer
+
+    @app.get('/deepy_api/workspace_viewer/native_files')
+    def native_files_availability(request: Request):
+        local = local_file_manager_client(request)
+        available = local and (sys.platform in ('win32', 'darwin') or shutil.which('xdg-open') is not None)
+        return {'available': available, 'local': local}
+
+    @app.post('/deepy_api/workspace_viewer/native_files')
+    def native_files(request: Request, payload: ViewerNativeFiles):
+        if not native_files_availability(request)['available']:
+            raise HTTPException(403, 'The file manager is available only to an authorized local client.')
+        reveal = payload.action == 'reveal'
+        if payload.key is not None and (not reveal or payload.source is None):
+            raise HTTPException(400, 'Select a media item in its gallery.')
+        path = viewer.file_manager_target(payload.workspace, payload.source, payload.key, reveal=reveal)
+        try:
+            open_file_manager(path, reveal=reveal)
+        except OSError as error:
+            raise HTTPException(503, 'Could not open the native file manager.') from error
+        return {'opened': True}
 
     @app.post('/deepy_api/workspace_viewer/storage')
     def storage(payload: ViewerMigration):
@@ -129,5 +192,7 @@ def mount_workspace_viewer(app, service):
             return await run_in_threadpool(add)
 
     @app.post('/deepy_api/workspace_viewer/{action}')
-    def action(action: Literal['reorder', 'eject', 'delete', 'copy', 'move', 'archive'], payload: ViewerAction):
+    def action(request: Request, action: Literal['reorder', 'eject', 'delete', 'copy', 'move', 'archive'], payload: ViewerAction):
+        if action == 'delete' and not local_file_manager_client(request):
+            raise HTTPException(403, 'Permanent deletion is available only to an authorized local client.')
         return viewer.action(action, payload.model_dump())

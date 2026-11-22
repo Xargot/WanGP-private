@@ -195,6 +195,7 @@ Each materialized session keeps its canonical decoder context in `context.json` 
 --save-quantized              # Save an INT8 Quanto checkpoint during model loading
 --convrot                     # With --save-quantized, save INT8 ConvRot instead of Quanto INT8
 --gpu DEVICE                  # Run on specific GPU device (e.g., "cuda:1")
+--h3-video-decode-gpu INDEX   # Optional second NVIDIA GPU for MiniMax H3 final video decoding (e.g., 1)
 ```
 
 ### Performance Profiles

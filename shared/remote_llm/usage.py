@@ -129,7 +129,8 @@ def build_remote_usage_stats(data: Mapping[str, Any] | None) -> dict[str, Any] |
             output_label += f" ({reasoning_output:,} reasoning)"
         parts.extend((input_label, output_label, f"turn {total_tokens:,} tk"))
     if context_window:
-        parts.append(f"context {context_tokens:,} / {context_window:,} tk")
+        limit_label = " (model limit)" if data.get("context_window_is_model_limit") else ""
+        parts.append(f"context {context_tokens:,} / {context_window:,} tk{limit_label}")
     if not parts:
         return None
     return {

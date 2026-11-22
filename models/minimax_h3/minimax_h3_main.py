@@ -268,7 +268,7 @@ def _load_text_encoder(filename, dtype, distilled=False):
     return text_encoder
 
 
-def _load_video_vae(filename, qkv_splitting=True, upsampling=False, single_frame=False, image_decoder=False):
+def _load_video_vae(filename, qkv_splitting=True, upsampling=False, single_frame=False, image_decoder=False, *, decoder_only=False):
     lightvae = filename in (VIDEO_VAE_LIGHT_FILE, VIDEO_VAE_LIGHT_INT8_FILE)
     sol = filename == VIDEO_VAE_SOL_INT8_FILE
     qkv_splitting = qkv_splitting and not sol  # Sol's windows read the fused q / k / v projection
@@ -278,6 +278,8 @@ def _load_video_vae(filename, qkv_splitting=True, upsampling=False, single_frame
     print(f"Loading MiniMax H3 Video VAE '{filename}'...")
     with init_empty_weights(include_buffers=False):
         vae = MiniMaxH3VideoVAE(upsampling=upsampling, decoder_num_layers=12 if lightvae else 36, single_frame=single_frame, image_decoder=image_decoder, sol=sol)
+    if decoder_only:
+        del vae.encoder, vae.quant_conv
     if sol:  # its output head and LayerNorm are stored and run in FP32
         vae.decoder.proj_out._lock_dtype = vae.decoder.norm_out._lock_dtype = torch.float32
     decoder_heads = vae.decoder.transformer_blocks[0].attn.heads
@@ -285,6 +287,8 @@ def _load_video_vae(filename, qkv_splitting=True, upsampling=False, single_frame
     if split_map is not None:
         offload.split_linear_modules(vae, split_map)
     def preprocess(state_dict):
+        if decoder_only:
+            state_dict = {key: value for key, value in state_dict.items() if key.startswith(("decoder.", "post_quant_conv."))}
         if split_map is not None:  # q / k / v rows grouped, as MMGP splits them (quantized ones included)
             group_qkv_rows(state_dict, decoder_heads)
         for name in ("latents_mean", "latents_std"):
@@ -347,7 +351,8 @@ def model_factory(model_filename, text_encoder_filename, qkv_splitting, dtype=to
                   model_type="minimax_h3_fl2va", reference_mode=False, video_vae_filename=VIDEO_VAE_FILE,
                   audio_vae_filename=AUDIO_VAE_FILE, latent_upscaler_filename=os.path.join(LATENT_UPSCALER_FOLDER, LATENT_UPSCALER_FILE),
                   shared_h3_pipeline=None, qkv_layout="interleaved", pdd=False, pdd_num_steps=None, pdd_block_size=None, vdn=False, audio_only=False,
-                  fixed_prompt_filename=None, veda=False, vsa=False, image_model=False, distilled_text_encoder=False, remake_mode=None):
+                  fixed_prompt_filename=None, veda=False, vsa=False, image_model=False, distilled_text_encoder=False, remake_mode=None,
+                  secondary_video_decode_gpu=None):
     transformer = _load_transformer(model_filename, dtype, qkv_splitting, qkv_layout, pdd, pdd_num_steps, pdd_block_size, vdn, veda, vsa)
     h3_image = image_model == H3_IMAGE_MODEL
     if shared_h3_pipeline is None:
@@ -366,6 +371,13 @@ def model_factory(model_filename, text_encoder_filename, qkv_splitting, dtype=to
         latent_upscaler = shared_h3_pipeline.latent_upscaler
     fixed_prompt = load_fixed_prompt(fixed_prompt_filename) if fixed_prompt_filename is not None else None
     pipeline = MiniMaxH3Pipeline(transformer, text_encoder, video_vae, audio_vae, latent_upscaler=latent_upscaler, reference_mode=reference_mode, audio_only=audio_only, dtype=dtype, fixed_prompt=fixed_prompt, image_model=image_model, remake_mode=remake_mode)
+    if secondary_video_decode_gpu is not None and not (audio_only or image_model):
+        if shared_h3_pipeline is not None:
+            pipeline.secondary_video_decoder = shared_h3_pipeline.secondary_video_decoder
+        elif video_vae_filename in (VIDEO_VAE_FILE, VIDEO_VAE_INT8_FILE, VIDEO_VAE_LIGHT_FILE, VIDEO_VAE_LIGHT_INT8_FILE):
+            pipeline.secondary_video_decoder = (secondary_video_decode_gpu, partial(_load_video_vae, video_vae_filename, video_vae_qkv_splitting, decoder_only=True))
+        else:
+            print("[MiniMax H3] The selected video VAE uses primary-GPU decoding.")
     if save_quantized:
         from wgp import save_quantized_model
         save_quantized_model(transformer, model_type, model_filename[0], dtype, None,

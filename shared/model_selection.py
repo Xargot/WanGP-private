@@ -9,6 +9,18 @@ from pathlib import Path
 
 
 PREFERENCE_CHOICES = {"speed": ("fast", "standard", "any"), "size": ("smaller", "larger", "any")}
+GENERATION_PRIORITIES = {"speed": "fast", "balanced": "any", "quality": "standard"}
+
+
+def rank_video_candidates(records, priority, size):
+    speed = GENERATION_PRIORITIES[priority]
+    ranked, _ = rank_models(records, [], {"speed": speed, "size": size}, "video")
+    acceleration_order = {
+        "speed": {"native": 0, "profiles": 1, "none": 2},
+        "balanced": {"profiles": 0, "native": 1, "none": 2},
+        "quality": {"none": 0, "profiles": 0, "native": 1},
+    }[priority]
+    return sorted(ranked, key=lambda record: acceleration_order.get(record.get("accelerated"), 2))
 
 
 @lru_cache(maxsize=256)

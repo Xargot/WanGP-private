@@ -48,6 +48,28 @@ REMOTE_HISTORY_MAX_CHARS = 400_000  # a restored conversation travels in one mes
 REMOTE_HISTORY_TOOL_RESULT_CHARS = 1_500
 REMOTE_HISTORY_RECORD = "conversation_history.json"
 REMOTE_TOOL_FAILURE_LIMIT = 2
+GENERATION_FAILURE_LIMIT = 4
+GENERATION_PHASES = {"wangp_prepare_video": "prepare", "wangp_validate": "prepare", "wangp_generate": "submit"}
+
+
+def _tool_error(result: dict[str, Any]) -> str:
+    return str(result.get("error") or next((item["message"] for item in result.get("diagnostics") or ()
+                                           if isinstance(item, dict) and item.get("severity") == "error" and item.get("message")), ""))
+
+
+def _guide_generation_failure(name: str, result: dict[str, Any]) -> dict[str, Any]:
+    if name not in GENERATION_PHASES or result.get("hint") or not (
+        result.get("valid") is False or result.get("status") in {"error", "failed"}
+    ):
+        return result
+    if result.get("job_id"):
+        hint = "Use the existing job_id to check its result before considering a new submission."
+    elif name == "wangp_generate":
+        hint = "For a prepared video, submit only its validation_id. If preparation failed, fix the reported field first."
+    else:
+        hint = "Correct the reported field once. If the user must supply missing information or change a requirement, ask them."
+    issue = _tool_error(result)
+    return {**result, "hint": f"{issue[:500]} {hint}".strip()}
 
 
 def _send(send_cmd, payload) -> None:
@@ -198,15 +220,20 @@ def run_remote_deepy_turn(server_config: dict[str, Any], session, text: str, sys
     status_phase = ""
     engine_label = ENGINE_LABELS.get(engine, str(engine or "Remote LLM").strip() or "Remote LLM")
     failed_calls: dict[tuple[str, str], tuple[int, str]] = {}
+    generation_failures: dict[str, tuple[int, str]] = {}
 
     def record_tool_failure(signature: tuple[str, str], error: str) -> int:
         with session.turn_lock:
             count = failed_calls.get(signature, (0, ""))[0] + 1
             failed_calls[signature] = (count, error[:500])
+            phase = GENERATION_PHASES.get(signature[0])
+            if phase:
+                generation_failures[phase] = (generation_failures.get(phase, (0, ""))[0] + 1, error[:500])
             return count
 
-    def stop_repeating_tool(name: str, error: str) -> dict[str, Any]:
-        notice = f"Deepy stopped after {name} repeatedly failed with the same arguments. Correct the arguments before retrying."
+    def stop_repeating_tool(name: str, error: str, *, changed_arguments=False) -> dict[str, Any]:
+        notice = ("Deepy stopped after repeated generation tool failures. Review the reported problem before trying again."
+                  if changed_arguments else f"Deepy stopped after {name} repeatedly failed with the same arguments. Correct the arguments before retrying.")
         if error:
             notice += f"\n\nLast tool error\n{error}"
         with session.turn_lock:
@@ -367,6 +394,11 @@ def run_remote_deepy_turn(server_config: dict[str, Any], session, text: str, sys
                 if record_tool_failure(signature, result["error"]) > REMOTE_TOOL_FAILURE_LIMIT:
                     stop_repeating_tool(tool_name, result["error"][:500])
                     return
+                with session.turn_lock:
+                    phase_count, phase_error = generation_failures.get(GENERATION_PHASES.get(tool_name), (0, ""))
+                if phase_count >= GENERATION_FAILURE_LIMIT:
+                    stop_repeating_tool(tool_name, phase_error, changed_arguments=True)
+                    return
             set_remote_status("waiting", f"Waiting for {engine_label}...", "loading")
         elif event.kind == "usage":
             stats = build_remote_usage_stats(event.data)
@@ -411,22 +443,24 @@ def run_remote_deepy_turn(server_config: dict[str, Any], session, text: str, sys
         try:
             with tool_turn:
                 signature = AssistantEngine._call_signature({"name": name, "arguments": arguments})
+                phase = GENERATION_PHASES.get(name)
                 with session.turn_lock:
                     count, last_error = failed_calls.get(signature, (0, ""))
+                    phase_count, phase_error = generation_failures.get(phase, (0, ""))
                 if count >= REMOTE_TOOL_FAILURE_LIMIT and not session.interrupt_requested:
                     return stop_repeating_tool(name, last_error)
+                if phase_count >= GENERATION_FAILURE_LIMIT and not session.interrupt_requested:
+                    return stop_repeating_tool(name, phase_error, changed_arguments=True)
                 result = run_tool(name, arguments)
                 if not isinstance(result, dict):
                     return result
-                invalid_settings = name == "wangp_validate" and result.get("valid") is False
+                invalid_settings = phase == "prepare" and result.get("valid") is False
                 if invalid_settings or result.get("status") in {"error", "failed"}:
-                    error = result.get("error")
-                    if not error and invalid_settings:
-                        error = next((item.get("message") for item in result.get("diagnostics", ()) if item.get("severity") == "error"), "")
-                    record_tool_failure(signature, str(error or ""))
+                    record_tool_failure(signature, _tool_error(result) or str(result.get("hint") or ""))
                 else:
                     with session.turn_lock:
                         failed_calls.pop(signature, None)
+                        generation_failures.pop(phase, None)
                 return result
         finally:
             with tool_calls:
@@ -442,7 +476,7 @@ def run_remote_deepy_turn(server_config: dict[str, Any], session, text: str, sys
             finish_reasoning()
         validation_error = toolbox.validate_tool_call(name, arguments)
         if validation_error:
-            return {"status": "error", "tool": name, "error": validation_error}
+            return _guide_generation_failure(name, {"status": "error", "tool": name, "error": validation_error})
         if not begin_assistant_action(session):
             return {"status": "interrupted", "tool": name, "cancelled": True, "error": "The user interrupted before this action started."}
         tool_call_id = f"remote_{uuid.uuid4().hex}"
@@ -456,6 +490,8 @@ def run_remote_deepy_turn(server_config: dict[str, Any], session, text: str, sys
             result = toolbox.call(name, arguments)
         except Exception as exc:
             result = toolbox.file_access_policy.virtualize_result({"status": "error", "tool": name, "error": str(exc)})
+        if isinstance(result, dict):
+            result = _guide_generation_failure(name, result)
         session.messages.append({"role": "tool", "tool_call_id": tool_call_id, "content": json.dumps(result, ensure_ascii=False)})
         _send(send_cmd, assistant_chat.complete_tool_call(session, assistant_id, ui_tool_id, result))
         checkpoint_assistant_turn(session)

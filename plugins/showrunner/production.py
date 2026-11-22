@@ -1280,7 +1280,7 @@ def _op_remove_overlay(doc, op, by, revision, base_revision):
 def _op_log(doc, op, by, revision, base_revision):
     text = re.sub(r"\n{3,}", "\n\n", "\n".join(" ".join(line.split()) for line in str(op.get("text") or "").strip().splitlines()))  # its lines kept: Deepy's tables and lists
     if text:
-        doc["log"].append({"id": uuid.uuid4().hex[:8], "time": now(), "by": by, "text": text[:4000], **({"shot": op["shot"]} if op.get("shot") else {})})
+        doc["log"].append({"id": uuid.uuid4().hex[:8], "time": now(), "by": by, "text": text if by == "deepy" and op.get("reply") else text[:4000], **({"shot": op["shot"]} if op.get("shot") else {})})
         del doc["log"][:-500]
 
 

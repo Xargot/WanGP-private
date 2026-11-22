@@ -483,7 +483,7 @@ class ShowrunnerToolbox:
             if renders:
                 response["renders"] = renders
         response.update(self._prompt_guides(target, added if shots is not None else [] if cast or style or outline else [shot["id"] for shot in target.snapshot()["shots"]]))
-        if target.doc["stage"] in ("brief", "planning"):  # a plan() that only reads leaves the revision as it was
+        if target.doc["shots"] and target.doc["stage"] in ("brief", "planning"):
             target.apply([{"op": "stage", "stage": "review"}], by="system", record=False)
             response["revision"] = target.doc["revision"]
         return response

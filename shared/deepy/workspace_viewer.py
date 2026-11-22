@@ -13,7 +13,10 @@ from shared.utils.gallery_sources import GALLERY_SOURCES, SOURCES
 from shared.utils.gallery_view import gallery_offset
 from shared.utils.config_store import update_config
 from shared.utils.workspaces import ARCHIVE_AFTER_DAYS_KEY, ARCHIVE_PERIODS, media_available
-from shared.utils.workspace_storage import bundle_files
+from shared.utils.workspace_storage import OUTPUT_KEYS, bundle_files
+
+
+_OUTPUT_KEY_BY_KIND = {'image': 'image_save_path', 'audio': 'audio_save_path', '3d': 'mesh_save_path'}
 
 
 def retain_entries(gallery, prefix, indices, *, inplace=False):
@@ -149,6 +152,107 @@ class WorkspaceViewer:
             raise ValueError('This media is no longer in the workspace.')
         return entry
 
+    def file_manager_target(self, workspace, source=None, key=None, *, reveal=False):
+        """Resolve a configured output or a registered media selection on the server."""
+        with self.service._mutation_lock, self.service.gallery_lock:
+            if workspace != self.service.workspace_id:
+                raise ValueError('The active workspace changed. Try again from the current workspace.')
+            gen = self.service._state['gen']
+            gallery = SOURCES[source or gen['current_gallery_source']]
+            config = self.service.workspace_output_config(workspace)
+            if key is not None:
+                path = self._entry(workspace, gallery.id, key)['path']
+            else:
+                paths, selected = gen[gallery.files_key], gen[gallery.selected_key]
+                path = paths[selected] if selected is not None and 0 <= selected < len(paths) else None
+            kind = self.service.gallery._detect_media_type(path) if path else gallery.kinds[-1]
+            if not reveal:
+                directory = Path(config.get(_OUTPUT_KEY_BY_KIND.get(kind, 'save_path')) or config['save_path']).resolve()
+                if not directory.is_dir():
+                    raise ValueError('The configured output folder does not exist.')
+                return directory
+            return self._output_media(path, gallery, config)
+
+    def _output_media(self, path, gallery, config):
+        kind = self.service.gallery._detect_media_type(path)
+        if not path or kind not in gallery.kinds:
+            raise ValueError('Select a media file in the active gallery.')
+        file = Path(path).resolve()
+        roots = [Path(config[setting]).resolve() for setting in OUTPUT_KEYS if config.get(setting)]
+        if not any(file.is_relative_to(root) for root in roots):
+            raise ValueError('The selected file is outside the configured workspace outputs.')
+        if not file.is_file() or self.service.gallery._detect_media_type(file) != kind:
+            raise ValueError('The selected media file is unavailable.')
+        return file
+
+    def _delete_media(self, workspace, source, entries, gen):
+        service = self.service
+        config = service.workspace_output_config(workspace)
+        gallery = SOURCES[source]
+        count = 0
+        removed, failures = set(), []
+        with service.workspaces.lock:
+            saved = [(item['id'], dict(service.workspaces.get(item['id'])['gallery'])) for item in service.workspaces.catalog()]
+            states = [(None, gen), *saved]
+            registered = {
+                path: Path(os.path.abspath(path))
+                for _, state in states
+                for gallery_source in GALLERY_SOURCES
+                for path in state.get(gallery_source.files_key, ())
+                if isinstance(path, str)
+            }
+            registered_files = set(registered.values())
+            bundles = {}
+            for entry in entries:
+                name = registered[entry['path']]
+                if name.is_symlink():
+                    raise ValueError('The selected gallery entry is a symbolic link.')
+                main = self._output_media(name, gallery, config)
+                ledger = main.with_name(main.name + '.wangp-files.json')
+                if ledger.is_symlink():
+                    raise ValueError('The companion index is a symbolic link.')
+                try:
+                    companions = set(bundle_files(main).values()) - {main}
+                except (OSError, ValueError) as error:
+                    raise ValueError(f'Could not verify companion files for {main.name}.') from error
+                if any(member.is_symlink() for member in companions):
+                    raise ValueError(f'A companion of {main.name} is a symbolic link.')
+                if ledger.is_file():
+                    companions.add(ledger)
+                aliases, removable = bundles.setdefault(main, ({main}, companions - registered_files))
+                aliases.add(name)
+                removable.difference_update(member for member in tuple(removable) if name.with_name(member.name) in registered_files)
+
+            for main, (aliases, companions) in bundles.items():
+                try:
+                    main.unlink()
+                except OSError as error:
+                    failures.append(f'{main.name}: {error.strerror or str(error)}')
+                    continue
+                count += 1
+                removed.update(aliases)
+                for member in sorted(companions):
+                    try:
+                        member.unlink(missing_ok=True)
+                    except OSError as error:
+                        failures.append(f'Could not delete companion {member.name}: {error.strerror or str(error)}')
+
+            for workspace_id, state in states:
+                changed = False
+                for gallery_source in GALLERY_SOURCES:
+                    paths = state.get(gallery_source.files_key, [])
+                    indices = [index for index, path in enumerate(paths)
+                               if not isinstance(path, str) or registered[path] not in removed]
+                    if len(indices) != len(paths):
+                        retain_entries(state, gallery_source.prefix, indices, inplace=workspace_id is None)
+                        changed = True
+                if changed and workspace_id is not None:
+                    try:
+                        service.workspaces.save(workspace_id, state, retain_missing=False)
+                    except OSError:
+                        failures.append('The files were removed, but a workspace could not save its updated gallery.')
+        return count, failures
+
     def info(self, workspace, source, key):
         with self.service._mutation_lock:
             entry = self._entry(workspace, source, key)
@@ -232,34 +336,12 @@ class WorkspaceViewer:
                     return {'count': len(entries)}
             if action not in ('reorder', 'eject', 'delete', 'move'):
                 raise ValueError('Unknown workspace media action.')
+            count = len(entries)
             if action == 'delete':
                 service.require_idle()
                 if payload.get('confirmed') is not True:
                     raise ValueError('Confirm permanent file deletion first.')
-                # A file may be referenced more than once or by several workspaces.
-                removed, failures = set(), []
-                for entry in entries:
-                    path = os.path.abspath(entry['path'])
-                    try:
-                        main = Path(path).resolve()
-                        companions = [member for member in bundle_files(path).values() if member != main]
-                        for member in [*companions, main]:
-                            member.unlink(missing_ok=True)
-                        Path(path + '.wangp-files.json').unlink(missing_ok=True)
-                        removed.add(os.path.normcase(path))
-                    except OSError as exc:
-                        failures.append(f'{Path(path).name}: {exc.strerror}')
-                for group in (gallery.prefix for gallery in GALLERY_SOURCES):
-                    retain_entries(gen, group, [i for i, path in enumerate(gen[group + 'file_list']) if os.path.normcase(os.path.abspath(path)) not in removed], inplace=True)
-                with service.workspaces.lock:
-                    for target in service.workspaces.catalog():
-                        saved = dict(service.workspaces.get(target['id'])['gallery'])
-                        for group in (gallery.prefix for gallery in GALLERY_SOURCES):
-                            paths = saved.get(group + 'file_list', [])
-                            indices = [i for i, path in enumerate(paths) if not isinstance(path, str) or os.path.normcase(os.path.abspath(path)) not in removed]
-                            if len(indices) != len(paths):
-                                retain_entries(saved, group, indices)
-                        service.workspaces.save(target['id'], saved, retain_missing=False)
+                count, failures = self._delete_media(workspace, source, entries, gen)
             else:
                 indices = [entry['index'] for entry in catalog['entries'] if entry['key'] not in chosen]
                 if action == 'reorder':
@@ -283,4 +365,4 @@ class WorkspaceViewer:
             gen['selected_video_time'] = None
             service.publish('gallery', service.gallery_snapshot())
             service.host_changed()
-            return {'count': len(entries), 'errors': failures}
+            return {'count': count, 'errors': failures}

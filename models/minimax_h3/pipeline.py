@@ -7,6 +7,7 @@ import math
 import os
 
 import numpy as np
+import psutil
 import torch
 import torch.nn.functional as F
 import torchaudio.functional as audio_F
@@ -14,6 +15,7 @@ from PIL import Image
 from tqdm import tqdm
 
 from mmgp import offload, transfer
+from shared.image_vae.tiling import AUTO_MARGIN, AUTO_MARGIN_SHARE
 from shared.utils.loras_mutipliers import extract_loras_side, parse_loras_multipliers, update_loras_slists
 from shared.utils.text_encoder_cache import TextEncoderCache
 from shared.utils.phase_progress import control_video_encoding, generation_progress
@@ -24,7 +26,7 @@ from .constants import (H3_AUDIO_REFINEMENT_DENOISE, H3_AUDIO_REFINEMENT_SETTING
                         H3_HYPERFLOW_LORA, H3_PHASE_2_NOISE_LEVEL_START_DEFAULT, H3_REGENERATE_IC_LORA, H3_REGENERATE_IC_TASK, H3_REGENERATE_LORA,
                         h3_grouped_masking_enabled, h3_veda_full_layers)
 from .dialogue import H3_DIALOGUE_GENERATION, generate_dialogue, is_dialogue_prompt
-from .excerpts import H3_AUDIO_EXCERPTS_SETTING, H3_VIDEO_EXCERPTS_SETTING, parse_excerpts, reference_video_frame_limit
+from .excerpts import H3_AUDIO_EXCERPTS_SETTING, H3_VIDEO_EXCERPTS_SETTING, parse_excerpts, reference_video_frame_limit, video_excerpt_ranges
 from .first_block_cache import MiniMaxH3FirstBlockCache
 from .interrupt import GenerationInterrupted
 from .h3_image import (H3_IMAGE_MAX_IMAGES, H3_IMAGE_MODEL, H3_IMAGE_PICTURE_LABEL, H3_IMAGE_REFERENCE_SHORT_EDGE, H3_IMAGE_VISION_SHORT_EDGE,
@@ -430,6 +432,8 @@ class MiniMaxH3Pipeline:
         self.remake_mode = remake_mode  # Viggle Remake: "swap" or "edit"
         self.source_edit = fixed_prompt is not None or remake_mode is not None  # the Viggle layout: the source video as the first reference, then the edited frames
         self.vae = video_vae
+        self.secondary_video_decoder = None
+        self._active_secondary_video_vae = None
         if video_vae.upsampling:
             # Masked refiners require a decoder that preserves the input dimensions.
             self.refinement_api = None
@@ -478,7 +482,7 @@ class MiniMaxH3Pipeline:
     @_interrupt.setter
     def _interrupt(self, value):
         self._abort = bool(value)
-        for name in ("transformer", "text_encoder", "vae", "audio_vae", "latent_upscaler", "dialogue_whisper"):
+        for name in ("transformer", "text_encoder", "vae", "audio_vae", "latent_upscaler", "dialogue_whisper", "_active_secondary_video_vae"):
             if hasattr(self, name):
                 module = getattr(self, name)
                 if module is not None:
@@ -588,6 +592,54 @@ class MiniMaxH3Pipeline:
         self._check_abort()
         return self.vae.encode_condition(video.unsqueeze(0), self.device, keep_all_latents=keep_all_latents).cpu()
 
+    @staticmethod
+    def _decode_video_batch(vae, video, target_frames, uint8_rounding):
+        decoded = [vae.decode(video[item:item + 1], uint8_rounding)[0, :, :target_frames] for item in range(video.shape[0])]
+        return decoded[0] if len(decoded) == 1 else torch.cat(decoded, dim=1)
+
+    def _decode_video_on_secondary(self, video, target_frames, uint8_rounding, set_progress_status):
+        index, load_vae = self.secondary_video_decoder
+        if not video.is_cuda or index == video.device.index or not 0 <= index < torch.cuda.device_count():
+            print(f"[MiniMax H3] Secondary decode GPU {index} is unavailable. Decoding on the primary GPU.")
+            return None
+
+        device = torch.device("cuda", index)
+        free, _ = torch.cuda.mem_get_info(device)
+        budget = free - max(AUTO_MARGIN, int(free * AUTO_MARGIN_SHARE))
+        if self.vae.decode_vram is not None:
+            budget = min(budget, self.vae.decode_vram)
+        minimum_working = 2 * self.vae.TOKEN_ROW_BYTES * self.vae.MIN_CALL_ROWS + self.vae.FIXED_BYTES
+        if budget < self.vae.weights_bytes + minimum_working:
+            print(f"[MiniMax H3] Insufficient VRAM for decoding on {device}. Decoding on the primary GPU.")
+            return None
+        if psutil.virtual_memory().available < self.vae.weights_bytes:
+            print("[MiniMax H3] Insufficient system RAM to prepare the secondary decoder. Decoding on the primary GPU.")
+            return None
+
+        self._check_abort()
+        try:
+            if set_progress_status is not None:
+                set_progress_status(f"Decoding H3 Video on {torch.cuda.get_device_name(device)}")
+            with torch.device("cpu"):
+                vae = load_vae()
+            self._active_secondary_video_vae = vae
+            self._check_abort()
+            with torch.cuda.device(device), torch.device(device):
+                vae.decode_vram = budget
+                vae.enable_tiling(tile_sample_min_height=256, tile_sample_min_width=256)
+                vae.to(device)
+                decoded = self._decode_video_batch(vae, video.cpu().to(device), target_frames, uint8_rounding)
+                self._check_abort()
+                return decoded
+        except (torch.OutOfMemoryError, NotImplementedError) as error:
+            print(f"[MiniMax H3] Secondary video decode on {device} could not finish ({error}). Decoding on the primary GPU.")
+            self._check_abort()
+            if set_progress_status is not None:
+                set_progress_status("VAE Decoding of Video and Audio")
+            return None
+        finally:
+            self._active_secondary_video_vae = None
+
     def _waveform(self, waveform, sample_rate):
         if waveform is None:
             return None
@@ -614,13 +666,12 @@ class MiniMaxH3Pipeline:
         return self._waveform(audio, sample_rate)
 
     def _load_video_excerpts(self, path, positions, fps, height, width):
-        from shared.utils.utils import get_resampled_video_transparent, get_video_info
+        from shared.utils.utils import get_resampled_video_transparent
 
-        source_fps, _, _, source_frames = get_video_info(path)
         excerpts = []
-        for start, duration in parse_excerpts(positions, fps, source_frames / source_fps, "Reference Positions", video_frames=True):
+        for start, count in video_excerpt_ranges(path, positions, fps):
             self._check_abort()
-            frames = get_resampled_video_transparent(path, int(start * fps), round(duration * fps), fps)
+            frames = get_resampled_video_transparent(path, start, count, fps)
             excerpts.append(torch.stack([_resize_video(frame.permute(2, 0, 1).float().div_(127.5).sub_(1.0).unsqueeze(1), height, width)[:, 0] for frame in frames], dim=1))
         return excerpts
 
@@ -1980,9 +2031,10 @@ class MiniMaxH3Pipeline:
         if not self.audio_only and decoded_video is None:
             if frozen_target_video is None:
                 video = video.to(self.vae._model_dtype)
-                decoded = [self.vae.decode(video[item:item + 1], uint8_rounding)[0, :, :target_frames] for item in range(video.shape[0])]  # one image at a time
-                decoded_video = decoded[0] if len(decoded) == 1 else torch.cat(decoded, dim=1)
-                del decoded
+                if self.secondary_video_decoder is not None and not (image_outputs or refinement_mode):
+                    decoded_video = self._decode_video_on_secondary(video, target_frames, uint8_rounding, set_progress_status)
+                if decoded_video is None:
+                    decoded_video = self._decode_video_batch(self.vae, video, target_frames, uint8_rounding)
                 if uint8_rounding is None:
                     decoded_video = decoded_video.clamp_(-1.0, 1.0)
             else:

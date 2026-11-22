@@ -192,6 +192,19 @@ def validate_declared_settings(session, supplied, resolve_media=None):
         raise ValueError("This model requires exactly one image_refs input.")
     if (model_def.get("at_least_one_image_ref_needed") or "I" in effective.get("video_prompt_type", "")) and not refs:
         raise ValueError("The selected model/input mode requires image_refs.")
+    if resolve_media is not None:
+        check_video_timing(session, model_def, effective, resolve_media)
+
+
+def check_video_timing(session, model_def, effective, resolve_media):
+    if not effective.get("video_guide"):
+        return
+    module = session._ensure_runtime().module
+    inputs = dict(effective)
+    for key in ("video_guide", "video_guide2", "video_guide3", "video_source", "video_mask"):
+        if inputs.get(key):
+            inputs[key] = resolve_media(inputs[key], key)
+    return module.validate_video_timing(inputs.get("model_type", inputs.get("base_model_type")), model_def, inputs)
 
 
 def preflight(session, prepare_generation, prepare_postprocess, settings=None, media=None, process=None, parameters=None, detail="summary"):
@@ -223,6 +236,9 @@ def preflight(session, prepare_generation, prepare_postprocess, settings=None, m
                         "availability": session.get_model_availability(model_type),
                         "checks_unavailable": ["Ancillary/optional processor downloads and model-specific inference checks are not covered by checkpoint availability.", "Settings copied from profiles/templates are explicit inputs; their original source cannot be inferred."]}
                 task["inputs"] = input_metadata(session, supplied, explicit)
+                timing = check_video_timing(session, model_def, effective, lambda value, key: value)
+                if timing is not None:
+                    task["video_timing"] = timing
                 names = {str(item): given for _, item, given in given_media(supplied, explicit)}
                 given_roles = {role for role, _, _ in given_media(supplied, explicit) if explicit.get(role) is not None}  # their only change is the reference resolved to a file
                 task["active_modes"] = {key: effective.get(key, "") for key in ("image_prompt_type", "video_prompt_type", "audio_prompt_type")}
@@ -253,10 +269,11 @@ def preflight(session, prepare_generation, prepare_postprocess, settings=None, m
                     else:
                         task["checks_unavailable"].append("Initial dimensions depend on reference/control inputs and are resolved during generation.")
                     task["sizing"]["scope"] = "Initial canvas/input sizing, before model-specific processing or optional upscaling; later windows may use other inputs."
-                fps = float(effective.get("force_fps") or 0) or schema.get("fps")
+                force_fps = str(effective.get("force_fps") or "")
+                fps = (timing or {}).get("fps") or (float(force_fps) if force_fps not in ("", "auto", "source", "control") else schema.get("fps"))
                 if effective.get("video_length") and fps and not (model_def.get("audio_only") or model_def.get("image_outputs") or model_def.get("mesh_outputs")):
                     task["requested_video"] = {"frames": int(effective["video_length"]), "fps": float(fps), "duration_seconds": round(int(effective["video_length"]) / float(fps), 3)}
-                    if model_def.get("sliding_window") and effective.get("image_mode", 0) == 0:
+                    if model_def.get("sliding_window") and effective.get("image_mode", 0) == 0 and "control_windows" not in (timing or {}):
                         if any(flag in effective.get("image_prompt_type", "") for flag in "VL"):
                             task["checks_unavailable"].append("The window plan of a continued video depends on its retained source frames and is resolved during generation.")
                         else:

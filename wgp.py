@@ -24,7 +24,8 @@ if p not in sys.path:
     sys.path.insert(0, p)
 from shared.native_runtime import preload_preferred_libstdcxx
 preload_preferred_libstdcxx()
-from shared.default_device import set_default_cuda_device_from_arg; set_default_cuda_device_from_arg("gpu")
+from shared.default_device import set_default_cuda_device_from_arg
+set_default_cuda_device_from_arg("gpu", secondary_arg="h3-video-decode-gpu")
 # # os.environ.pop("TORCH_LOGS", None)  # make sure no env var is suppressing/overriding
 # os.environ["TORCH_LOGS"]= "recompiles"
 import torch._logging as tlog
@@ -93,11 +94,12 @@ from shared.utils.audio_video import truncate_audio, shift_audio_trim_ranges, tr
 from shared.utils.audio_metadata import read_audio_metadata, extract_creation_datetime_from_metadata, resolve_audio_creation_datetime
 from shared.utils.media_recording import record_file_metadata as shared_record_file_metadata
 from shared.utils.settings_bundle import is_wangp_settings_filename
-from shared.utils.video_decode import decode_video_frames_ffmpeg, probe_video_stream_metadata, read_frame_count, virtual_own_frames
+from shared.utils.video_decode import decode_video_frames_ffmpeg, probe_video_stream_metadata, virtual_own_frames
 from shared.utils.video_metadata import extract_source_images  # also a plugin global (Queue Editor)
 from shared.utils.virtual_media import get_virtual_image, get_virtual_media_entry, get_virtual_media_vsource, media_source_exists, padded_virtual_media, parse_virtual_media_path, replace_virtual_media_source, strip_virtual_media_suffix
 from shared.utils import video_continuation
-from shared.utils.frame_scheduler import resolve_window_geometry, SLASH_BLOCK_RE, build_default_window_plan, build_extension_window, build_frame_scheduler, fit_video_length, floor_frame_count, has_slash_commands, normalize_frame_count, set_video_length_rounding, prepare_loras_mult_windows
+from shared.utils.frame_scheduler import SLASH_BLOCK_RE, build_extension_window, build_frame_scheduler, default_generation_windows, fit_video_length, floor_frame_count, generation_window_sizes, has_slash_commands, normalize_frame_count, set_video_length_rounding, prepare_loras_mult_windows
+from shared.utils.video_temporal import guide_read_range, validate_control_join, validate_guide_windows
 from shared.match_archi import match_nvidia_architecture
 from shared.attention import ATTENTION_MODE_AVAILABILITY, get_attention_modes, get_supported_attention_modes, get_default_attention_mode, get_override_attention_modes, get_supported_override_attention_modes
 from shared.utils.utils import truncate_for_filesystem, sanitize_file_name, process_images_multithread, get_default_workers, resize_lanczos_frames, expand_or_shrink_mask, prepare_binary_mask_frame
@@ -430,15 +432,9 @@ def estimate_first_window_overlap_frames(image_start, video_source, keep_frames_
     if video_source is None:
         return 0
     try:
-        source_frames = read_frame_count(video_source, target_fps)
+        return video_continuation.source_frames_count(video_source, keep_frames_video_source, target_fps)
     except Exception:
         return max_frames_in_memory  # not readable here (the generation reports it): any overlap is taken as available
-    try:
-        keep_frames = source_frames if len(str(keep_frames_video_source or "")) == 0 else int(keep_frames_video_source)
-    except Exception:
-        return source_frames
-    source_frames = max(0, source_frames + keep_frames) if keep_frames < 0 else min(source_frames, keep_frames)
-    return source_frames
 
 def clean_image_list(gradio_list, keep_alpha=False):
     if not isinstance(gradio_list, list): gradio_list = [gradio_list]
@@ -1777,6 +1773,11 @@ def validate_settings(state, model_type, single_prompt, inputs, silent=False):
     if hasattr(model_handler, "validate_generative_settings"):
         error = model_handler.validate_generative_settings(model_type, model_def, inputs)
         if error is not None and len(error) > 0:
+            return err(error)
+    if not is_edit_mode:
+        try:
+            validate_video_timing(model_type, model_def, inputs, prompts)
+        except ValueError as error:
             return err(error)
     if model_def.get("custom_sigmas", False):
         # A mode may force one phase, or restore its usual distilled step count.
@@ -3258,6 +3259,89 @@ def get_computed_fps(force_fps, base_model_type , video_guide, video_source ):
             fps = get_video_real_fps(control)
     return fps
 
+
+def generation_video_length(model_def, requested, video_guide, flags, fps, image_mode):
+    minimum, step, offset = model_def.get("frames_minimum", 5), model_def.get("latent_size", model_def.get("frames_steps", 4)), model_def.get("frames_offset", 1)
+    length = fit_video_length(requested, minimum, step, offset)
+    own_frames = virtual_own_frames(video_guide, fps) if image_mode == 0 and "-" not in flags else None
+    if own_frames is not None and length > normalize_frame_count(own_frames, minimum, step, offset):
+        own_frames = None
+    return (min(requested, own_frames), own_frames) if own_frames is not None else (length, None)
+
+
+def pad_virtual_guide(video_guide, own_frames, required_frames):
+    if own_frames and required_frames > own_frames:
+        source_frames = virtual_own_frames(video_guide)
+        return padded_virtual_media(video_guide, source_frames, math.ceil(required_frames * source_frames / own_frames))
+    return video_guide
+
+
+def validate_video_timing(model_type, model_def, inputs, prompts=None):
+    video_guide = inputs.get("video_guide")
+    flags = (inputs.get("video_prompt_type") or "") + (model_def.get("set_video_prompt_type") or "")
+    image_flags = inputs.get("image_prompt_type") or ""
+    if not video_guide or "V" not in flags or str(inputs.get("mode") or "").startswith("edit_"):
+        return
+    reference = "-" in flags
+    skip = model_def.get("skip_video_guide_preprocess", False)
+    skip = any_letters(flags, skip) if isinstance(skip, str) else bool(skip)
+    native_check = model_def.get("validate_native_video_timing")
+    if skip and native_check is None:
+        return
+    try:
+        source = inputs.get("video_source") if "V" in image_flags else None
+        fps = get_computed_fps(str(inputs.get("force_fps") or ""), get_base_model_type(model_type), video_guide, source)
+        if skip:
+            return {"fps": fps, **native_check(inputs, fps)}
+        if not reference and (inputs.get("image_mode") or "L" in image_flags or "R" in flags or model_def.get("custom_preprocessor")):
+            return  # this route needs the runtime's selected source or custom preprocessing
+        guides = {"video_guide": video_guide}
+        if model_def.get("preprocess_video_guide2"):
+            for key, flag in (("video_guide2", "+"), ("video_guide3", "*")):
+                if flag in flags and inputs.get(key):
+                    guides[key] = inputs[key]
+        if reference:
+            if not model_def.get("reference_video_max_frames"):
+                raise ValueError("The selected model does not support this reference-video mode. Choose a supported control-video mode or a model that takes video references.")
+            return {"fps": fps, **validate_guide_windows(model_def, guides, None, [], fps, source_frames=0, has_start_image=False, flags=flags)}
+
+        has_start = bool(inputs.get("image_start")) and "S" in image_flags and not model_def.get("fake_start_image")
+        source_frames = video_continuation.source_frames_count(source, inputs.get("keep_frames_video_source", ""), fps) if source else 0
+        available = 1 if has_start else source_frames
+        size, overlap, discard = generation_window_sizes(model_def, inputs.get("sliding_window_size") or 0,
+            inputs.get("sliding_window_overlap") or 0, inputs.get("sliding_window_discard_last_frames") or 0)
+        length, own_frames = generation_video_length(model_def, int(inputs["video_length"]), video_guide, flags, fps, 0)
+        policy = "exact" if own_frames is not None else model_def.get("frame_scheduler_output_policy")
+        scheduler = None
+        if frame_scheduler_supported(model_type, model_def):
+            if prompts is None:
+                prompts = prompt_parser.split_prompt_units(inputs.get("prompt") or "", inputs.get("multi_prompts_gen_type", "")) or [""]
+            scheduler, error = generation_frame_scheduler(model_def, prompts, fps, length, size, overlap, discard, policy, available, source, has_start, 0)
+            if error:
+                raise ValueError(error)
+        if scheduler and scheduler["active"]:
+            windows = scheduler["windows"]
+            length = scheduler["predicted_total_frames"]
+        else:
+            windows = default_generation_windows(model_def, total_frames=length, window_size=size, overlap=overlap, discard=discard,
+                available_overlap=available, has_source=source is not None, output_frame_policy=policy, virtual_guide=own_frames is not None)
+        guides["video_guide"] = pad_virtual_guide(video_guide, own_frames, length + windows[-1]["trim_last_frames"])
+        return {"fps": fps, **validate_guide_windows(model_def, guides, inputs.get("video_mask"), windows, fps,
+                source_frames=source_frames, has_start_image=has_start, flags=flags)}
+    except (OSError, TypeError, ZeroDivisionError) as error:
+        raise ValueError(f"Unable to check the video inputs for {model_type}: {error}") from error
+
+
+def generation_frame_scheduler(model_def, prompts, fps, length, size, overlap, discard, policy, available, source, has_start, image_mode):
+    defaults = model_def.get("sliding_window_defaults", {})
+    return build_frame_scheduler(prompts, total_frames=length, fps=fps, window_size=size or length, default_overlap=overlap,
+        minimum=model_def.get("frames_minimum", 5), step=model_def.get("frames_steps", 4),
+        frame_offset=model_def.get("frames_offset", 1), overlap_offset=defaults.get("overlap_offset", 1),
+        max_overlap=defaults.get("overlap_max"), preserve_exact_output_frames=model_def.get("image_end_frame_position", False),
+        output_frame_policy=policy, supported_model_commands=model_def.get("prompt_slash_commands", []),
+        allow_new_shot=image_prompt_types_allow_t2v(model_def, image_mode), first_window_overlap_frames=available,
+        initial_shared_frames=int(bool(has_start or source is not None)), discard_last_frames=discard)
+
 def get_model_name(model_type, description_container = [""]):
     model_def = get_model_def(model_type)
     if model_def == None: 
@@ -4563,7 +4647,9 @@ def load_models(model_type, override_profile = -1, output_type="video", config_i
             _load_models_info(f"Loading Module '{filename}' ...")
 
 
-    model_type_handler = model_types_handlers[base_model_type] 
+    model_type_handler = model_types_handlers[base_model_type]
+    if args.h3_video_decode_gpu is not None and model_type_handler.__module__ == "models.minimax_h3.minimax_h3_handler":
+        model_kwargs["secondary_video_decode_gpu"] = args.h3_video_decode_gpu
     text_encoder_URLs= get_model_recursive_prop(model_type, "text_encoder_URLs", return_list=True, model_def=model_def)
     if text_encoder_URLs is not None:
         text_encoder_filename = get_model_filename(model_type=model_type, quantization= text_encoder_qtype, dtype_policy = transformer_dtype_policy, URLs=text_encoder_URLs)
@@ -7942,20 +8028,12 @@ def generate_media(
     model_filename = get_model_filename(base_model_type)  
 
     frames_offset = model_def.get("frames_offset", 1)
-    if sliding_window_size !=0:
-        sliding_window_size = floor_frame_count(sliding_window_size, frames_minimum, latent_size, frames_offset)
-    sliding_window_defaults = model_def.get("sliding_window_defaults", {})
-    if sliding_window_overlap !=0:
-        if sliding_window_defaults.get("overlap_default", 0) != sliding_window_overlap:
-            overlap_offset = sliding_window_defaults.get("overlap_offset", 1)
-            sliding_window_overlap = sliding_window_overlap // latent_size * latent_size if overlap_offset == 0 else (sliding_window_overlap - overlap_offset) // latent_size * latent_size + overlap_offset
+    sliding_window_size, sliding_window_overlap, sliding_window_discard_last_frames = generation_window_sizes(
+        model_def, sliding_window_size, sliding_window_overlap, sliding_window_discard_last_frames)
     sub_parallel_window_size = max(0, int(sub_parallel_window_size or 0))
     if sub_parallel_window_size !=0:
         sub_parallel_window_size += 1
     sub_parallel_window_overlap = max(0, int(sub_parallel_window_overlap or 0))
-    if sliding_window_discard_last_frames !=0:
-        discard_step = sliding_window_defaults.get("discard_step", latent_size)  # 1 for models that recycle no latents
-        sliding_window_discard_last_frames = sliding_window_discard_last_frames // discard_step * discard_step
 
     # VAE Tiling
     device_mem_capacity = torch.cuda.get_device_properties(None).total_memory / 1048576
@@ -7988,10 +8066,7 @@ def generate_media(
     fps = 1 if is_image else get_computed_fps(force_fps, base_model_type , video_guide, video_source )
     # A virtual control video keeps its own length, in frames at the output rate, whatever lengths the model renders: the render pads it up to the next one, and the output is trimmed back.
     # Asked for more than that rounding, it is a shorter control video like any other: temporal outpainting
-    guide_own_frames = virtual_own_frames(video_guide, fps) if image_mode == 0 and "-" not in video_prompt_type else None
-    if guide_own_frames is not None and fit_video_length(video_length, frames_minimum, latent_size, frames_offset) > normalize_frame_count(guide_own_frames, frames_minimum, latent_size, frames_offset):
-        guide_own_frames = None
-    video_length = min(video_length, guide_own_frames) if guide_own_frames is not None else fit_video_length(video_length, frames_minimum, latent_size, frames_offset)
+    video_length, guide_own_frames = generation_video_length(model_def, video_length, video_guide, video_prompt_type, fps, image_mode)
     window_output_policy = "exact" if guide_own_frames is not None else model_def.get("frame_scheduler_output_policy")
     current_video_length = video_length
     gen_state = {}
@@ -8001,25 +8076,10 @@ def generate_media(
     if not scheduler_supported and has_slash_commands(prompts):
         raise gr.Error("Prompt slash window commands require a video model with Sliding Window support.")
     if scheduler_supported:
-        frame_scheduler, frame_scheduler_error = build_frame_scheduler(
-            prompts,
-            total_frames=int(video_length or frames_minimum),
-            fps=float(fps),
-            window_size=int(sliding_window_size or video_length or frames_minimum),
-            default_overlap=int(sliding_window_overlap or 0),
-            minimum=frames_minimum,
-            step=frames_steps,
-            frame_offset=frames_offset,
-            overlap_offset=model_def.get("sliding_window_defaults", {}).get("overlap_offset", 1),
-            max_overlap=model_def.get("sliding_window_defaults", {}).get("overlap_max"),
-            preserve_exact_output_frames=model_def.get("image_end_frame_position", False),
-            output_frame_policy=window_output_policy,
-            supported_model_commands=model_def.get("prompt_slash_commands", []),
-            allow_new_shot=image_prompt_types_allow_t2v(model_def, image_mode),
-            first_window_overlap_frames=first_window_available_overlap,
-            initial_shared_frames=1 if (not fake_start_image and image_start is not None) or video_source is not None else 0,
-            discard_last_frames=sliding_window_discard_last_frames,
-        )
+        frame_scheduler, frame_scheduler_error = generation_frame_scheduler(
+            model_def, prompts, fps, int(video_length or frames_minimum), sliding_window_size, sliding_window_overlap,
+            sliding_window_discard_last_frames, window_output_policy, first_window_available_overlap,
+            video_source, not fake_start_image and image_start is not None, image_mode)
         if frame_scheduler_error is not None:
             raise gr.Error(frame_scheduler_error)
     if frame_scheduler is not None and frame_scheduler["active"]:
@@ -8226,11 +8286,11 @@ def generate_media(
         reuse_frames = 0
     if scheduler_active:
         default_windows_template = []
-    elif any_sliding_window:
-        first_window_overlap = min(max(1, default_reuse_frames), first_window_available_overlap) if video_source is not None else min(1, first_window_available_overlap)
-        default_windows_template = build_default_window_plan(total_frames=current_video_length, window_size=sliding_window_size, default_overlap=default_reuse_frames, discard_last_frames=sliding_window_discard_last_frames, minimum=frames_minimum, step=frames_steps, frame_offset=frames_offset, overlap_offset=sliding_window_defaults.get("overlap_offset", 1), max_overlap=sliding_window_defaults.get("overlap_max"), first_window_overlap=first_window_overlap, first_window_available_overlap=first_window_available_overlap, initial_shared_frames=1 if first_window_overlap > 0 else 0, preserve_exact_output_frames=model_def.get("image_end_frame_position", False), output_frame_policy=window_output_policy)
     else:
-        default_windows_template = [resolve_window_geometry(current_video_length, 0, 0, frames_minimum, frames_steps, frame_offset=frames_offset, output_frame_policy="exact")] if guide_own_frames is not None else [{"output_frames": current_video_length, "overlap_frames": 0, "discard_last_frames": 0, "trim_last_frames": 0, "frame_num": current_video_length}]
+        default_windows_template = default_generation_windows(model_def, total_frames=current_video_length,
+            window_size=sliding_window_size, overlap=sliding_window_overlap, discard=sliding_window_discard_last_frames,
+            available_overlap=first_window_available_overlap, has_source=video_source is not None,
+            output_frame_policy=window_output_policy, virtual_guide=guide_own_frames is not None)
     default_windows = [dict(window) for window in default_windows_template]
     if not scheduler_active:
         sliding_window = len(default_windows) > 1 or default_windows[0]["overlap_frames"] > 0 or default_windows[0]["trim_last_frames"] > 0  # that path trims a window to its length
@@ -8262,9 +8322,7 @@ def generate_media(
 
     first_window_video_length = current_video_length
     guide_frames_needed = video_length + (scheduled_windows if scheduler_active else default_windows)[-1]["trim_last_frames"]
-    if guide_own_frames is not None and guide_frames_needed > guide_own_frames:
-        guide_source_frames = virtual_own_frames(video_guide)  # padding counts the file's frames, at its own rate
-        video_guide = padded_virtual_media(video_guide, guide_source_frames, math.ceil(guide_frames_needed * guide_source_frames / guide_own_frames))
+    video_guide = pad_virtual_guide(video_guide, guide_own_frames, guide_frames_needed)
     original_prompts = display_original_prompts.copy()
     original_alt_prompts = display_original_alt_prompts.copy()
     gen["sliding_window"] = sliding_window 
@@ -8582,16 +8640,16 @@ def generate_media(
             skip_video_guide_preprocess = model_def.get("skip_video_guide_preprocess", False)  # True, or video_prompt_type letters that make the model read the guide itself
             skip_video_guide_preprocess = any_letters(video_prompt_type, skip_video_guide_preprocess) if isinstance(skip_video_guide_preprocess, str) else bool(skip_video_guide_preprocess)
             if video_guide is not None and not skip_video_guide_preprocess:
-                guide_frames_limit = round(model_def["reference_video_max_frames"] * fps / model_def["fps"]) if reference_videos else max(aligned_guide_end_frame, source_video_frames_count - source_video_overlap_frames_count + requested_frames_to_generate)
+                if window_no == 1 and source_video_frames_count and not (reference_videos or reset_control_aligment or "R" in video_prompt_type or model_def.get("custom_preprocessor")):
+                    validate_control_join(video_guide, fps, source_video_frames_count)
+                guide_frames_extract_start, guide_read_end = guide_read_range(model_def, reference_videos, fps, aligned_guide_start_frame, aligned_window_start_frame, aligned_guide_end_frame)
+                guide_frames_limit = guide_read_end if reference_videos else max(guide_read_end, source_video_frames_count - source_video_overlap_frames_count + requested_frames_to_generate)
                 keep_frames_parsed_full, error = parse_keep_frames_video_guide(keep_frames_video_guide, guide_frames_limit)
                 if len(error) > 0:
                     raise gr.Error(f"invalid keep frames {keep_frames_video_guide}")
-                guide_frames_extract_start = 0 if reference_videos else aligned_window_start_frame if extract_guide_from_window_start else aligned_guide_start_frame
-                extra_control_frames = model_def.get("extra_control_frames", 0)
-                if extra_control_frames > 0 and aligned_guide_start_frame >= extra_control_frames: guide_frames_extract_start -= extra_control_frames
                         
                 keep_frames_parsed = [True] * -guide_frames_extract_start if guide_frames_extract_start  <0 else []
-                keep_frames_parsed += keep_frames_parsed_full[max(0, guide_frames_extract_start): guide_frames_limit if reference_videos else aligned_guide_end_frame]
+                keep_frames_parsed += keep_frames_parsed_full[max(0, guide_frames_extract_start):guide_read_end]
                 guide_frames_extract_count = len(keep_frames_parsed)
 
                 process_all = resolve_model_preprocess_all(model_def, base_model_type=base_model_type, video_prompt_type=video_prompt_type, image_prompt_type=image_prompt_type, audio_prompt_type=audio_prompt_type, custom_settings=custom_settings)
@@ -8761,15 +8819,18 @@ def generate_media(
             frames_to_inject_parsed = [frames_to_inject.get(frame_no) for frame_no in range(window_start_frame if extract_guide_from_window_start else guide_start_frame, min(guide_end_frame, max(frames_to_inject, default=-1) + 1))]
             if (video_guide is not None and not skip_video_guide_preprocess) or len(frames_to_inject_parsed) > 0 and not custom_frames_injection or model_def.get("forced_guide_mask_inputs", False):
                 any_mask = video_mask is not None or model_def.get("forced_guide_mask_inputs", False)
-                any_guide_padding = model_def.get("pad_guide_video", False)
-                dont_cat_preguide = extract_guide_from_window_start or model_def.get("dont_cat_preguide", False) or sparse_video_image is not None 
+                any_guide_padding = not reference_videos and model_def.get("pad_guide_video", False)
+                dont_cat_preguide = reference_videos or extract_guide_from_window_start or model_def.get("dont_cat_preguide", False) or sparse_video_image is not None
+                guide_role = ("Reference video" if reference_videos else f"Control video, window {window_no}") if (
+                    video_guide is not None and not skip_video_guide_preprocess and not model_def.get("custom_preprocessor") and sparse_video_image is None and not is_image) else None
                 from shared.utils.utils import prepare_video_guide_and_mask
                 src_videos, src_masks = prepare_video_guide_and_mask(   [video_guide_processed] + ([] if video_guide_processed2 is None else [video_guide_processed2]) + ([] if video_guide_processed3 is None else [video_guide_processed3]),
                                                                         [video_mask_processed] + ([] if video_guide_processed2 is None else [video_mask_processed2]) + ([] if video_guide_processed3 is None else [None]),
                                                                         None if dont_cat_preguide or fake_start_image and window_no==1 else pre_video_guide, 
                                                                         image_size, current_video_length, latent_size,
                                                                         any_mask, any_guide_padding, guide_inpaint_color, 
-                                                                        keep_frames_parsed, [] if custom_frames_injection else frames_to_inject_parsed , outpainting_dims, video_guide_outpainting_ratio, outpainting_quantize_margins=outpainting_quantize_margins, frame_offset=frames_offset)
+                                                                        keep_frames_parsed, [] if custom_frames_injection else frames_to_inject_parsed , outpainting_dims, video_guide_outpainting_ratio, outpainting_quantize_margins=outpainting_quantize_margins, frame_offset=frames_offset,
+                                                                        guide_role=guide_role, guide_lookback=0 if reference_videos else model_def.get("extra_control_frames", 0))
                 video_guide_processed = video_guide_processed2 = video_guide_processed3 = video_mask_processed = video_mask_processed2 = None
                 src_video, src_video2, src_video3 = (src_videos + [None, None])[:3]
                 src_mask, src_mask2 = (src_masks + [None])[:2] 

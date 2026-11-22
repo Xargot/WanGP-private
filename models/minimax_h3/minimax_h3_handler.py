@@ -17,7 +17,7 @@ from shared.utils.hf import build_hf_url
 from shared.utils.frame_scheduler import normalize_overlap
 from shared.utils.generation_overrides import get_override, set_override
 
-from .excerpts import H3_AUDIO_EXCERPTS_SETTING, H3_EXCERPT_SETTINGS, H3_VIDEO_EXCERPTS_SETTING, parse_excerpts, reference_video_frame_limit
+from .excerpts import H3_AUDIO_EXCERPTS_SETTING, H3_EXCERPT_SETTINGS, H3_VIDEO_EXCERPTS_SETTING, parse_excerpts, reference_video_frame_limit, validate_video_excerpts
 from .constants import (H3_AUDIO_REFINEMENT_SETTING, H3_CONTROL_LATENT_CONTINUATION, H3_MASK_MODE_DEFAULT, H3_MASK_MODE_GROUPED_ROWS,
                         H3_MASK_MODE_SHARED_TIMESTEP, H3_MASK_MODE_SETTING, H3_PHASE_2_NOISE_LEVEL_START_DEFAULT, H3_REGENERATE_LORA,
                         H3_VEDA_FULL_LAYERS_CHOICES, H3_VEDA_FULL_LAYERS_SETTING, h3_grouped_masking_enabled, h3_veda_full_layers)
@@ -1030,7 +1030,7 @@ class family_handler:
                 "deepy_prompt_infos": REF2VA_DEEPY_PROMPT_INFOS,
                 "sliding_window_defaults": {"window_min": 124, "window_max": 481, "window_step": 17, "window_default": 362,
                                             "overlap_min": 1, "overlap_max": 120, "overlap_step": 17, "overlap_offset": 1, "overlap_default": 18,
-                                            "discard_step": 1},
+                                            "discard_step": 1, "overlap_rounding": "nearest"},
                 "frames_selection_maximum": 737,
                 "image_prompt_types_allowed": "TSEVL",
                 "end_frames_always_enabled": True,
@@ -1066,9 +1066,13 @@ class family_handler:
                 },
                 "preprocess_video_guide2": True,
                 "skip_video_guide_preprocess": "1",  # excerpts are decoded by the pipeline from the source file
+                "validate_native_video_timing": validate_video_excerpts,
                 "mask_preprocessing": {"selection": ["", "A", "NA"]},
                 "reference_video_enabled": True,
+                "source_reference_excerpt": {"video_prompt_type": "V1-U", "custom_settings": {H3_VIDEO_EXCERPTS_SETTING: "end"}},
                 "reference_video_max_frames": reference_video_frame_limit(1, 24),  # 362 frames (15 s)
+                "reference_video_min_seconds": 2,
+                "reference_video_total_limit": lambda fps: reference_video_frame_limit(1, fps),
                 "reference_video_max_size": (768, 1344),
                 "any_audio_prompt": True,
                 "audio_prompt_choices": True,
@@ -1109,7 +1113,7 @@ class family_handler:
                 "deepy_prompt_infos": FL2VA_DEEPY_PROMPT_INFOS,
                 "sliding_window_defaults": {"window_min": 124, "window_max": 481, "window_step": 17, "window_default": 362,
                                             "overlap_min": 1, "overlap_max": 120, "overlap_step": 17, "overlap_offset": 1, "overlap_default": 18,
-                                            "discard_step": 1},
+                                            "discard_step": 1, "overlap_rounding": "nearest"},
                 "image_prompt_types_allowed": "TSEVL",
                 "end_frames_always_enabled": True,
                 "audio_guide_window_slicing": True,
@@ -1585,7 +1589,7 @@ class family_handler:
                    text_encoder_quantization=None, dtype=torch.bfloat16,
                    mixed_precision_transformer=False, save_quantized=False, submodel_no_list=None,
                    text_encoder_filename=None, shared_h3_pipeline=None, shared_h3_offloadobj=None,
-                   disable_pinning=False, VAE_upsampling=None, **kwargs):
+                   disable_pinning=False, VAE_upsampling=None, secondary_video_decode_gpu=None, **kwargs):
         from .minimax_h3_main import model_factory
 
         pdd = model_def.get("pdd", False)
@@ -1612,7 +1616,8 @@ class family_handler:
                                  vdn=model_def.get("vdn", False), veda=model_def.get("veda", False), vsa=model_def.get("fasth3", False),
                                  audio_only=base_model_type == TTS_REF2VA_PRUNED_ARCHITECTURE,
                                  fixed_prompt_filename=os.path.join(VIGGLE_ASSET_FOLDER, VIGGLE_PROMPT_FILE) if viggle else None,
-                                 image_model=image_model, distilled_text_encoder=distilled_text_encoder, remake_mode=remake_mode)
+                                 image_model=image_model, distilled_text_encoder=distilled_text_encoder, remake_mode=remake_mode,
+                                 secondary_video_decode_gpu=secondary_video_decode_gpu)
         pipeline.ptd = model_def.get("ptd", False)
         pipe = {"transformer": pipeline.transformer}
         if image_model:

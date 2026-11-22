@@ -80,7 +80,10 @@ export function mountDirector(root) {
     else if (working()) {
       items = [doc.director.state === 'pausing' ? ['pause-now', 'pause', 'Pause now', 'Stop what it is generating too: it is generated again on resume']
         : ['pause', 'pause', 'Pause', 'Pause after the current step and free the GPU; Resume continues the task in the same conversation, even after a restart'], ['stop', 'stop', 'Stop', 'Stop the task']];
-    } else if (!doc.shots.length) items = [['plan', 'wand', 'Plan', '', blocked || actions.planBlocked(doc)]];
+    } else if (!doc.shots.length) {
+      const resumePlan = doc.director.last?.task === 'plan' && ['cancelled', 'error', 'interrupted'].includes(doc.director.last.status);
+      items = [[resumePlan ? 'continue' : 'plan', 'wand', resumePlan ? 'Continue planning' : 'Plan', '', blocked || actions.planBlocked(doc)]];
+    }
     else {
       const shots = toShoot(doc), estimate = shots.length ? shootTime(doc, shots, renderActions) : '';
       items = [['shoot', 'clapper', 'Shoot', estimate && `${count(shots.length, 'shot')} to shoot: ${estimate}`, blocked || (shots.length ? '' : 'Nothing to shoot: every shot has a take. To shoot one again, select it and use Fix, or mark its take for a redo.')]];
@@ -139,7 +142,7 @@ export function mountDirector(root) {
   }
 
   function stepLine(step, logged) {
-    if (step.said != null) return logged.has(asLogged(step.said)) ? '' : `<div class="msg deepy md">${said(step.said.slice(-1800))}</div>`;  // its last words join the log when its task ends
+    if (step.said != null) return logged.some(text => text.endsWith(asLogged(step.said))) ? '' : `<div class="msg deepy md">${said(step.said.slice(-1800))}</div>`;  // its full reply joins the log when the task ends
     const tool = step.tool, label = tool.label || tool.name || '', failed = tool.status === 'error' || tool.error;
     if (!showAllErrors && (/Schema$/.test(label) || (failed && (REFUSED.test(tool.error || '') || /^(Unknown Tool|Retrying)/.test(label))))) return '';  // the contracts it reads, the calls it corrects by itself
     return `<div class="step ${failed ? 'error' : tool.status}">${icon(tool.status === 'running' ? 'loader' : failed ? 'alert' : 'check')}<span>${shotNames(label.replace(/^Showrunner: /, ''))}${tool.error ? `<span class="why">${esc(showAllErrors ? tool.error : tool.error.slice(0, 200))}</span>` : ''}</span></div>`;
@@ -149,7 +152,7 @@ export function mountDirector(root) {
   function renderFeed() {
     const doc = state.doc, live = state.live;
     noteSteps();
-    const logged = new Set(doc.log.slice(-8).map(entry => entry.text)), steps = live.steps.slice(-MAX_STEPS), items = [];
+    const logged = doc.log.slice(-8).map(entry => entry.text), steps = live.steps.slice(-MAX_STEPS), items = [];
     let next = 0;
     for (let index = 0; index <= doc.log.length; index++) {
       if (!next && steps[0]?.anchor <= index && live.steps.length > MAX_STEPS) items.push(['more', `<div class="step more">${count(live.steps.length - MAX_STEPS, 'earlier step')}</div>`]);

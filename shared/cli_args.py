@@ -68,6 +68,7 @@ def parse_wgp_args(config_filename: str, argv: Sequence[str] | None = None):
     add("--prevent-power-throttling", action=argparse.BooleanOptionalAction, default=None, help="Windows: override Configuration / Performance to keep full CPU speed in the background (enabled by default; --no-prevent-power-throttling lets Windows save power instead)")
     add("--server-name", type=str, default="", help="Server name")
     add("--gpu", type=str, default="", help="Default GPU Device")
+    add("--h3-video-decode-gpu", type=int, default=None, metavar="INDEX", help="Optional second CUDA GPU for MiniMax H3 final video decoding")
     add("--open-browser", action="store_true", help="open browser")
     # Deprecated model-selection shortcuts: keep accepting existing launch scripts.
     add("--t2v", action="store_true", help=argparse.SUPPRESS)

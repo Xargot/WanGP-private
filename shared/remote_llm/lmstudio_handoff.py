@@ -128,14 +128,15 @@ def lmstudio_inference(profile, call_tool, should_stop):
             inference.close()
 
 
-def _native_connection(backend):
-    backend._ensure_server()
+def _native_connection(backend, *, lookup_timeout=None):
+    if lookup_timeout is None:
+        backend._ensure_server()
     path = "/api/provider/lmstudio" if backend._api == 2 else "/config/providers"
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 5 if lookup_timeout is None else None
     while True:
-        response = requests.get(backend.base_url + path, auth=backend._auth(), timeout=10, allow_redirects=False)
+        response = requests.get(backend.base_url + path, auth=backend._auth(), timeout=lookup_timeout or 10, allow_redirects=False)
         # OpenCode 2 can report healthy before its local provider discovery completes.
-        if backend._api != 2 or response.status_code != 404 or time.monotonic() >= deadline:
+        if deadline is None or backend._api != 2 or response.status_code != 404 or time.monotonic() >= deadline:
             break
         time.sleep(0.25)
     if response.status_code != 200:
@@ -162,11 +163,11 @@ def _native_connection(backend):
     return base, {"Authorization": f"Bearer {key}"} if key else {}
 
 
-def _native_request(connection, route, payload=None):
+def _native_request(connection, route, payload=None, *, timeout=10):
     base, headers = connection
     method = "GET" if payload is None else "POST"
     try:
-        response = requests.request(method, f"{base}/api/v1/models{route}", json=payload, headers=headers, timeout=10, allow_redirects=False)
+        response = requests.request(method, f"{base}/api/v1/models{route}", json=payload, headers=headers, timeout=timeout, allow_redirects=False)
         if response.status_code != 200:
             raise RuntimeError(f"LM Studio model management failed (HTTP {response.status_code}).")
         return response.json()
@@ -177,6 +178,32 @@ def _native_request(connection, route, payload=None):
 def _loaded_instances(connection):
     return {model["key"]: [item["id"] for item in model["loaded_instances"]]
             for model in _native_request(connection, "")["models"]}
+
+
+def loaded_context_window(backend, model):
+    """Read the loaded instance's limit without starting or loading anything."""
+    if not model or urlsplit(backend.base_url).hostname not in _LOOPBACK:
+        return 0
+    try:
+        connection = _native_connection(backend, lookup_timeout=1)
+        if connection is None:
+            return 0
+        rows = _native_request(connection, "", timeout=1)["models"]
+        exact, by_key = [], []
+        for row in rows:
+            for instance in row["loaded_instances"]:
+                if instance["id"] == model:
+                    exact.append(instance)
+                if row["key"] == model:
+                    by_key.append(instance)
+        matches = exact or by_key
+        if len(matches) == 1:
+            context = matches[0]["config"]["context_length"]
+            if type(context) is int and context > 0:
+                return context
+    except (requests.RequestException, RuntimeError, TypeError, ValueError, KeyError, AttributeError):
+        pass  # Context reporting is optional when the API or instance is unavailable.
+    return 0
 
 
 def _unload_model(connection, model, free_vram):

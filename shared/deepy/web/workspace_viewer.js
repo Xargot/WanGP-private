@@ -1,7 +1,7 @@
 // Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 /* Full workspace management is available only in the native Gradio interface. */
 (() => {
-  const icons = {search:'<circle cx="10" cy="10" r="6"/><path d="m15 15 6 6"/>', close:'<path d="m6 6 12 12M6 18 18 6"/>', import:'<path d="M12 16V3m-5 5 5-5 5 5M4 15v6h16v-6"/>', eject:'<path d="m12 3 8 11H4l8-11ZM4 20h16"/>', delete:'<path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7M14 10v7"/>', copy:'<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V3H3v13h5"/>', archive:'<path d="M3 3h18v5H3zM5 8v13h14V8M10 12h4"/>'};
+  const icons = {search:'<circle cx="10" cy="10" r="6"/><path d="m15 15 6 6"/>', close:'<path d="m6 6 12 12M6 18 18 6"/>', import:'<path d="M12 16V3m-5 5 5-5 5 5M4 15v6h16v-6"/>', eject:'<path d="m12 3 8 11H4l8-11ZM4 20h16"/>', copy:'<rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V3H3v13h5"/>', archive:'<path d="M3 3h18v5H3zM5 8v13h14V8M10 12h4"/>'};
   const svg = key => `<svg viewBox="0 0 24 24" aria-hidden="true">${icons[key]}</svg>`;
   icons.broom = '<path d="m20 3-8 10m-3-2 6 5-5 6-8-7 7-4Zm-3 5 4 4"/>';
   icons.lock = '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V6a4 4 0 0 1 8 0v4M12 14v3"/>';
@@ -12,15 +12,36 @@
   icons.last = '<path d="m13 5 9 7-9 7V5ZM3 5l9 7-9 7V5Z"/>';
   icons.fullscreen = '<path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/>';
   icons.minimize = '<path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"/>';
+  icons.folder = '<path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v1H7l-4 9V7Zm0 12h15l4-9"/>';
+  icons.reveal = '<path d="M3 6h8l2 2h8v11H3z"/><circle cx="13" cy="13" r="2.5"/><path d="m15 15 2 2"/>';
+  icons.deleteDisk = '<path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M3 21 21 3"/>';
+  const nativeFilesPath = 'workspace_viewer/native_files';
   class WorkspaceViewer {
     constructor(picker, transport) {
       this.picker = picker; this.transport = transport; this.source = 'video'; this.selections = {}; this.requestId = 0;
       const button = document.createElement('button'); button.type = 'button'; button.title = button.ariaLabel = 'Explore workspace'; button.innerHTML = svg('search');
       picker.node.append(button); button.onclick = event => {event.stopPropagation(); this.open();};
+      transport.request(nativeFilesPath).then(({available, local}) => {
+        this.nativeFiles = available;
+        this.localFiles = local;
+        const workspace = () => picker.state?.selected;
+        if (available) picker.node.append(
+          this.fileManagerButton('Open Output Folder', 'folder', () => ({workspace: workspace(), action: 'open'}), picker.notice),
+          this.fileManagerButton('Show in Explorer', 'reveal', () => ({workspace: workspace(), action: 'reveal'}), picker.notice),
+        );
+        if (local) {
+          const remove = document.createElement('button'); remove.type = 'button';
+          remove.title = remove.ariaLabel = 'Delete from Disk'; remove.innerHTML = svg('deleteDisk');
+          remove.onclick = event => {event.stopPropagation(); this.deleteCurrent().catch(error => picker.notice(error.message));};
+          picker.node.append(remove);
+          this.dialog.querySelector('[data-action=delete]').hidden = false;
+        }
+        if (picker.state) picker.render(picker.state, true);
+      }).catch(() => {});  // a remote or disconnected client has no native file-manager controls
       this.dialog = document.createElement('dialog'); this.dialog.className = 'wangp-workspace-viewer'; this.dialog.ariaLabel = 'Workspace media viewer';
       this.dialog.innerHTML = `<header><div class="wv-heading"><div class="wv-workspace-picker"><select data-workspace aria-label="Workspace"></select><button data-create aria-label="Add workspace" title="Add workspace">${svg('create')}</button></div></div><div class="wv-header-actions"><button data-retention aria-label="Automatic workspace archiving" title="Automatic workspace archiving">${svg('broom')}</button><button data-close aria-label="Close workspace viewer" title="Close (Esc)">${svg('close')}</button></div><div class="wv-meta"><span data-summary></span><div class="wv-storage"><strong data-storage-label></strong><code data-folder></code><button data-folder-change hidden>Change Folder</button></div></div></header>
         <div class="wv-toolbar"><div role="tablist" data-sources aria-label="Workspace media"></div><span class="wv-spacer"></span><span data-activity></span><button data-protect aria-label="Protect workspace from automatic archiving" aria-pressed="false">${svg('unlock')}</button><button data-import>${svg('import')}Import</button><button data-refresh>Refresh</button><input data-files type="file" multiple hidden></div>
-        <div class="wv-selection"><span data-count></span><button data-page-select>Select page</button><button data-clear>Clear selection</button><div data-actions hidden><button data-action="eject">${svg('eject')}Eject</button><button data-action="delete">${svg('delete')}Delete files</button><button data-action="copy">${svg('copy')}Copy to workspace</button><button data-action="move">${svg('move')}Move to workspace</button><button data-action="archive">${svg('archive')}ZIP</button><button data-action="first" title="Move selected media to the oldest end">${svg('first')}Move to start</button><button data-action="last" title="Move selected media to the newest end">${svg('last')}Move to end</button></div></div>
+        <div class="wv-selection"><span data-count></span><button data-page-select>Select page</button><button data-clear>Clear selection</button><div data-actions hidden><button data-action="eject">${svg('eject')}Eject</button><button data-action="delete" hidden>${svg('deleteDisk')}Delete from Disk</button><button data-action="copy">${svg('copy')}Copy to workspace</button><button data-action="move">${svg('move')}Move to workspace</button><button data-action="archive">${svg('archive')}ZIP</button><button data-action="first" title="Move selected media to the oldest end">${svg('first')}Move to start</button><button data-action="last" title="Move selected media to the newest end">${svg('last')}Move to end</button></div></div>
         <p class="wv-notice" role="status" hidden></p><div class="wv-content"><div class="wv-gallery"><section class="wv-browser" aria-label="Workspace media grid"><div class="wv-grid" role="listbox" aria-multiselectable="true" aria-label="Media"></div><div class="wv-empty" hidden>No media in this gallery. Import files to get started.</div><div class="wv-rubber" hidden></div></section>
         <footer><span>Oldest → newest · Ctrl/⌘ click or drag on empty space to select · Drag tiles to reorder</span><div class="wv-pagination"><button data-prev aria-label="Older page">←</button><label>Page <input data-page type="number" min="1" aria-label="Page number"></label><span data-pages></span><button data-next aria-label="Newer page">→</button></div></footer></div>
         <aside><h3>Media details</h3><div class="wv-detail-panes"><div class="wv-preview"></div><div class="wv-divider" role="separator" tabindex="0" aria-label="Resize media preview and settings summary" aria-orientation="horizontal" aria-valuemin="10" aria-valuemax="80" aria-valuenow="34" title="Drag to resize · Arrow keys to adjust · Double-click to reset"></div><iframe title="Generation properties" sandbox=""></iframe></div><button data-extract-settings disabled title="Load the selected media's generation settings and close the workspace manager">Extract Settings</button></aside></div>`;
@@ -31,7 +52,7 @@
       this.modal.innerHTML = '<form><h2></h2><div class="wangp-workspace-body"><p></p><label data-name-label><span data-name-caption>Archive name</span><input maxlength="120" required></label><label data-target-label><span data-select-label>Target workspace</span><select required></select></label><div class="wangp-workspace-error" role="alert" hidden></div><div class="wangp-workspace-actions"><button type="button" data-cancel>Cancel</button><button type="submit">Confirm</button></div></div></form>';
       document.body.append(this.modal);
       this.modal.querySelector('[data-cancel]').onclick = () => this.modal.close();
-      this.modal.addEventListener('close', () => document.dispatchEvent(new Event('wangp-viewer-scope')));
+      this.modal.addEventListener('close', () => {this.deleteSelection = null; document.dispatchEvent(new Event('wangp-viewer-scope'));});
       this.modal.querySelector('form').onsubmit = event => {event.preventDefault(); this.confirm();};
       const storageButton = document.createElement('button'); storageButton.type = 'button'; storageButton.dataset.storage = ''; storageButton.textContent = 'Storage'; storageButton.title = 'Inspect or Convert Workspace Storage';
       this.dialog.querySelector('.wv-header-actions').prepend(storageButton);
@@ -80,6 +101,19 @@
       window.addEventListener('blur', () => queueMicrotask(suspend));
       window.addEventListener('pagehide', () => this.stopPreview());
       document.addEventListener('click', suspend);
+    }
+    fileManagerButton(label, icon, payload, notice) {
+      const button = document.createElement('button'); button.type = 'button'; button.title = button.ariaLabel = label; button.innerHTML = svg(icon);
+      button.onclick = async event => {
+        event.stopPropagation();
+        const request = payload();
+        if (!request.workspace) return;
+        button.disabled = true;
+        try {await this.transport.request(nativeFilesPath, request);}
+        catch (error) {notice(error.message);}
+        finally {button.disabled = false;}
+      };
+      return button;
     }
     get selected() {return this.selections[this.source] ??= new Set();}
     // One tab per gallery of the workspace, in the order and with the import filters published by the server.
@@ -314,6 +348,11 @@
       // Match the download icon in Gradio's gallery; download the original file.
       link.innerHTML = '<svg viewBox="0 0 32 32" aria-hidden="true"><path fill="currentColor" stroke="none" d="M26 24v4H6v-4H4v4a2 2 0 0 0 2 2h20a2 2 0 0 0 2-2v-4zm0-10l-1.41-1.41L17 20.17V2h-2v18.17l-7.59-7.58L6 14l10 10l10-10z"/></svg>';
       actions.append(link);
+      if (this.nativeFiles) {
+        const workspace = this.workspace, source = this.source;
+        actions.append(this.fileManagerButton('Show in Explorer', 'reveal',
+          () => ({workspace, source, action: 'reveal', key: item.key}), text => this.notice(text)));
+      }
       if (item.kind === 'image' || item.kind === 'video') {
         const button = document.createElement('button'); button.type = 'button';
         const update = () => {
@@ -367,21 +406,52 @@
       const media = this.loadPreview(item);
       if (item.kind === 'video' || item.kind === 'audio') media.play().catch(() => {});
     }
+    async deleteCurrent() {
+      const workspace = this.picker.state?.selected;
+      if (!workspace || this.busy || this.modal.open) return;
+      this.setBusy(true);
+      let state;
+      try {state = await this.transport.request('workspace_viewer', {workspace, initial: true});}
+      finally {this.setBusy(false);}
+      if (!state.selected.length) throw new Error('Select a media file in the gallery first.');
+      return this.action('delete', {
+        workspace, source: state.source, revision: state.revision, keys: state.selected,
+      }, state.items.find(item => item.key === state.selected[0])?.name);
+    }
     async run(action, extra = {}) {
       if (this.busy) return false;
       this.setBusy(true);
+      const report = text => this.dialog.open ? this.notice(text) : this.picker.notice(text);
       try {
-        const result = await this.transport.request('workspace_viewer/' + action, {workspace: this.workspace, source: this.source, revision: this.state.revision, keys: [...this.selected], ...extra});
+        const selection = action === 'delete' ? this.deleteSelection :
+          {workspace: this.workspace, source: this.source, revision: this.state.revision, keys: [...this.selected]};
+        const result = await this.transport.request('workspace_viewer/' + action, {...selection, ...extra});
         if (action === 'archive') {const link = document.createElement('a'); link.href = result.url; link.download = result.filename; document.body.append(link); link.click(); link.remove();}
-        if (['eject', 'delete', 'move'].includes(action)) this.selected.clear();
-        await this.load(this.page, true);
-        this.notice(result.errors?.length ? result.errors.join(' · ') : action === 'copy' ? `${result.count} media added to the target workspace.` : action === 'move' ? `${result.count} media moved to the target workspace.` : '');
+        if (this.dialog.open) {
+          if (['eject', 'delete', 'move'].includes(action)) this.selected.clear();
+          await this.load(this.page, true);
+        }
+        if (action === 'delete') {
+          const summary = result.count ? `${result.count} media file${result.count === 1 ? '' : 's'} deleted from disk.` : '';
+          report([summary, ...(result.errors || [])].filter(Boolean).join(' · '));
+        } else {
+          report(result.errors?.length ? result.errors.join(' · ') : action === 'copy' ? `${result.count} media added to the target workspace.` : action === 'move' ? `${result.count} media moved to the target workspace.` : '');
+        }
         return true;
-      } catch (error) {this.notice(error.message); if (this.modal.open) {const node = this.modal.querySelector('[role=alert]'); node.hidden = false; node.textContent = error.message;} await this.load(this.state.page, true); this.notice(error.message); return false;}
+      } catch (error) {
+        if (this.dialog.open && this.state) await this.load(this.state.page, true);
+        if (this.modal.open) {const node = this.modal.querySelector('[role=alert]'); node.hidden = false; node.textContent = error.message;}
+        report(error.message);
+        return false;
+      }
       finally {this.setBusy(false);}
     }
-    async action(action) {
-      if (this.busy || (action !== 'retention' && !this.selected.size)) return;
+    async action(action, selection = null, filename = null) {
+      if (this.busy || (action !== 'retention' && !selection && !this.selected.size)) return;
+      if (action === 'delete') {
+        if (!this.localFiles) return;
+        this.deleteSelection = selection || {workspace: this.workspace, source: this.source, revision: this.state.revision, keys: [...this.selected]};
+      }
       let retention;
       if (action === 'retention') {
         this.setBusy(true);
@@ -394,7 +464,13 @@
       if (action === 'first') return this.run('reorder', {edge: 'start'});
       this.modal.dataset.action = action;
       this.modal.querySelector('h2').textContent = {delete:'Delete files permanently',copy:'Copy to workspace',move:'Move to workspace',archive:'Download ZIP archive',retention:'Automatic workspace archiving'}[action];
-      this.modal.querySelector('p').textContent = action === 'retention' ? 'At the next WanGP startup, archive unlocked workspaces with no media additions, removals or reordering during this period. Their dedicated Deepy sessions are archived too. Media files stay in place. Opening or renaming a workspace does not reset its activity date.' : action === 'delete' ? `Permanently delete ${this.selected.size} selected media files from disk? They will also be removed from every workspace that references them. This cannot be undone.` : action === 'copy' ? 'Append the selected media to another workspace. The original files are shared, without copying them on disk.' : 'Choose the name of the ZIP to download.';
+      this.modal.querySelector('p').textContent = action === 'retention' ? 'At the next WanGP startup, archive unlocked workspaces with no media additions, removals or reordering during this period. Their dedicated Deepy sessions are archived too. Media files stay in place. Opening or renaming a workspace does not reset its activity date.' : action === 'copy' ? 'Append the selected media to another workspace. The original files are shared, without copying them on disk.' : 'Choose the name of the ZIP to download.';
+      if (action === 'delete') {
+        const {keys} = this.deleteSelection;
+        if (!filename && keys.length === 1) filename = this.state?.items.find(item => item.key === keys[0])?.name;
+        const files = filename ? `“${filename}”` : `${keys.length} selected media file${keys.length === 1 ? '' : 's'}`;
+        this.modal.querySelector('p').textContent = `Permanently delete ${files} from disk? This also removes gallery entries that use the same files. This cannot be undone.`;
+      }
       if (['copy', 'move'].includes(action)) this.modal.querySelector('p').textContent = 'Dedicated destinations receive independent file copies; shared destinations receive references. Original files remain on disk.' + (action === 'move' ? ' After success, remove these entries from the source gallery.' : '');
       this.modal.querySelector('[data-name-label]').hidden = action !== 'archive'; this.modal.querySelector('input').disabled = action !== 'archive';
       this.modal.querySelector('[data-name-caption]').textContent = 'Archive name'; this.modal.querySelector('input').maxLength = 120;
@@ -440,7 +516,8 @@
         finally {button.disabled = false; this.setBusy(false);}
         return;
       }
-      const ok = await this.run(this.modal.dataset.action, {confirmed: this.modal.dataset.action === 'delete', name: this.modal.querySelector('input').value, target: this.modal.querySelector('select').value});
+      const action = this.modal.dataset.action;
+      const ok = await this.run(action, action === 'delete' ? {confirmed: true} : {name: this.modal.querySelector('input').value, target: this.modal.querySelector('select').value});
       button.disabled = false; if (ok) this.modal.close();
     }
     async importFiles(files) {
