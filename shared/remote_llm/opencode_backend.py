@@ -352,7 +352,7 @@ class OpenCodeBackend:
         body: dict[str, Any] = {
             "parts": [{"type": "text", "text": str(text or "")}],
             "system": self._system_text(system_prompt, tools),
-            "tools": {"*": False, f"{OPENCODE_MCP_SERVER}_*": True},  # OpenCode's own tools stay off, including the ones later versions add
+            "tools": {"*": False, f"{OPENCODE_MCP_SERVER}_*": bool(tools)},  # OpenCode's own tools stay off, including the ones later versions add; WanGP's too in a turn without tools (the server shares them between sessions)
         }
         if model := self._model():
             body["model"] = model
@@ -638,8 +638,8 @@ class OpenCodeBackend:
             on_event(BackendEvent("commentary_promote", part, {"item_id": key}))
         return "".join(part for _key, part in final_parts).strip()
 
-    def one_shot(self, text: str, *, system_prompt: str, images: Sequence[str], max_output_tokens: int) -> str:
-        return self.run_turn(text, system_prompt=system_prompt, tools=[], images=images, on_event=lambda _event: None, call_tool=lambda _name, _args: {}, should_stop=lambda: False)
+    def one_shot(self, text: str, *, system_prompt: str, images: Sequence[str], max_output_tokens: int, should_stop: StopCallback | None = None) -> str:
+        return self.run_turn(text, system_prompt=system_prompt, tools=[], images=images, on_event=lambda _event: None, call_tool=lambda _name, _args: {}, should_stop=should_stop or (lambda: False))
 
     def interrupt(self) -> None:
         self._abort = True
