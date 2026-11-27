@@ -5,9 +5,80 @@ import json
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from shared.remote_llm.base import BackendEvent
 from shared.remote_llm.opencode_backend import OpenCodeBackend, _opencode_tools
+
+
+class PrintedToolCallTests(unittest.TestCase):
+    tools = [{"type": "function", "function": {"name": "wangp_toolbox", "parameters": {}}}]
+    printed_call = (
+        "<tool_call>\n<function=wangp_toolbox>\n<parameter=action>inspect_media</parameter>"
+        "\n<parameter=arguments>{\"media_ids\":[\"visual:123\"]}</parameter>\n</function>\n</tool_call>"
+    )
+
+    def setUp(self):
+        self.backend = OpenCodeBackend({}, toolbox=object())
+        self.addCleanup(self.backend.close)
+        self.events = []
+        self.requests = []
+        self.calls = []
+
+    def run_script(self, *steps, should_stop=lambda: False):
+        scripted = iter(steps)
+
+        def turn(text, *, on_event, call_tool, **_kwargs):
+            self.requests.append(text)
+            index = str(len(self.requests))
+            answer, execute = next(scripted)
+            if execute:
+                call_tool("wangp_toolbox", {"action": "inspect_media"})
+            on_event(BackendEvent("commentary_delta", answer, {"item_id": index}))
+            on_event(BackendEvent("commentary_promote", answer, {"item_id": index}))
+            return answer
+
+        def tool(name, args):
+            self.calls.append((name, args))
+            return {"status": "done"}
+
+        with patch.object(self.backend, "_run_turn", side_effect=turn):
+            return self.backend.run_turn("Inspect this image.", system_prompt="", tools=self.tools, images=[],
+                                         on_event=self.events.append, call_tool=tool, should_stop=should_stop)
+
+    def test_printed_call_after_thought_reaches_real_tool_on_one_retry(self):
+        answer = self.run_script(("Thinking about the tool.\n</think>\n\n" + self.printed_call, False), ("Image inspected.", True))
+        self.assertEqual(answer, "Image inspected.")
+        self.assertEqual(len(self.requests), 2)
+        self.assertIn("registered tool", self.requests[1])
+        self.assertNotIn("visual:123", self.requests[1])
+        self.assertEqual(self.calls, [("wangp_toolbox", {"action": "inspect_media"})])
+        self.assertTrue(any(event.kind == "commentary_remove" and event.data["item_id"] == "1" for event in self.events))
+        self.assertFalse(any(event.kind == "commentary_promote" and self.printed_call in event.text for event in self.events))
+
+    def test_repeated_printed_call_stops_with_clear_error(self):
+        with self.assertRaisesRegex(RuntimeError, "after one retry"):
+            self.run_script((self.printed_call, False), (self.printed_call, False))
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(self.calls, [])
+
+    def test_no_retry_when_a_real_tool_already_ran(self):
+        with self.assertRaisesRegex(RuntimeError, "already ran"):
+            self.run_script((self.printed_call, True))
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_code_samples_and_unknown_tools_pass_through(self):
+        fence = chr(96) * 3
+        for response in (f"Example:\n{fence}xml\n{self.printed_call}\n{fence}", self.printed_call.replace("wangp_toolbox", "unknown")):
+            self.assertEqual(self.run_script((response, False)), response)
+        self.assertEqual(len(self.requests), 2)
+        self.assertFalse(self.calls)
+
+    def test_cancelled_turn_never_retries(self):
+        self.run_script((self.printed_call, False), should_stop=lambda: True)
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(self.calls, [])
 
 
 class OpenCodeBackendTests(unittest.TestCase):
@@ -26,6 +97,43 @@ class OpenCodeBackendTests(unittest.TestCase):
                 else:
                     start_bridge.assert_not_called()
                 self.assertEqual(request.call_args_list[0].kwargs["json"]["permissions"], expected)
+
+    def test_opencode_2_restores_a_missing_bridge_on_an_existing_session(self):
+        tool = {"type": "function", "function": {"name": "wangp_toolbox", "parameters": {}}}
+        backend = OpenCodeBackend({}, toolbox=object())
+        self.addCleanup(backend.close)
+        backend._api, backend._session_id = 2, "existing"
+        backend._bridge = Mock(url="http://127.0.0.1:1/mcp")
+        requests = []
+        server_states = iter([
+            [{"name": "blender", "status": {"status": "connected"}}],
+            [{"name": "wangp", "status": {"status": "connecting"}}],
+            [{"name": "wangp", "status": {"status": "connected"}}],
+        ])
+
+        def request(method, path, **kwargs):
+            requests.append((method, path, kwargs))
+            return {"data": next(server_states)} if method == "GET" else {}
+
+        with patch.object(backend, "_ensure_server"), patch.object(backend, "_request", side_effect=request):
+            backend._ensure_session("instructions", [tool])
+        self.assertEqual([(method, path) for method, path, _ in requests],
+                         [("GET", "/api/mcp"), ("PUT", "/api/experimental/mcp/wangp"), ("GET", "/api/mcp"), ("GET", "/api/mcp")])
+        self.assertEqual(requests[1][2]["json"]["config"]["url"], backend._bridge.url)
+        self.assertEqual(backend._session_id, "existing")
+
+    def test_connected_bridge_is_reused_and_toolless_sessions_skip_lookup(self):
+        tool = {"type": "function", "function": {"name": "wangp_toolbox", "parameters": {}}}
+        backend = OpenCodeBackend({}, toolbox=object())
+        self.addCleanup(backend.close)
+        backend._api, backend._session_id = 2, "existing"
+        backend._bridge = Mock(url="http://127.0.0.1:1/mcp")
+        state = {"data": [{"name": "wangp", "status": {"status": "connected"}}]}
+        with patch.object(backend, "_ensure_server"), patch.object(backend, "_request", return_value=state) as request:
+            backend._ensure_session("instructions", [])
+            request.assert_not_called()
+            backend._ensure_session("instructions", [tool])
+            request.assert_called_once_with("GET", "/api/mcp", timeout=10)
 
     def test_tools_register_under_names_that_opencode_prefixes_back(self):
         tools = [{"type": "function", "function": {"name": name, "description": name, "parameters": {}}} for name in ("wangp_generate", "mcp_resource")]
@@ -67,6 +175,41 @@ class OpenCodeBackendTests(unittest.TestCase):
             backend.run_turn("continue", system_prompt="system", tools=[], images=[], on_event=lambda event: retries.append(event.text) if event.kind == "provider_retry" else None, call_tool=lambda *_args: {}, should_stop=lambda: False)
         self.assertTrue(aborted.is_set())
         self.assertEqual(retries, ["Free usage exceeded"])
+
+    def test_a_turn_without_tools_cannot_reach_wangp_tools(self):
+        # the server shares WanGP's tools between sessions: a nested inspection calling one would wait on the turn that started it
+        requests_made = []
+
+        def request(method, path, **kwargs):
+            requests_made.append((method, path, kwargs.get("json")))
+            return {"id": "ses_1", "data": {"id": "ses_2"}}
+
+        class Events:
+            encoding = ""
+
+            def raise_for_status(self):
+                pass
+
+            def close(self):
+                pass
+
+            def iter_lines(self, *, decode_unicode=False):
+                return iter(())
+
+        for tools, allowed in (([], False), ([{"type": "function", "function": {"name": "wangp_generate", "description": "", "parameters": {}}}], True)):
+            backend = OpenCodeBackend({"model_catalog": [{"provider": "opencode", "model": "free"}]})
+            backend._session_id, backend._ensure_session, backend._request = "ses_1", lambda *_args: None, request
+            requests_made.clear()
+            with patch("shared.remote_llm.opencode_backend.requests.get", return_value=Events()):
+                backend.run_turn("look", system_prompt="system", tools=tools, images=[], on_event=lambda _event: None, call_tool=lambda *_args: {}, should_stop=lambda: False)
+            body = next(body for _method, path, body in requests_made if path.endswith("/message"))
+            self.assertEqual(body["tools"], {"*": False, "wangp_*": allowed})
+        for toolbox, tools, effects in ((None, [], ["deny"]), (object(), [{"type": "function", "function": {"name": "wangp_generate", "description": "", "parameters": {}}}], ["deny", "allow"])):
+            backend = OpenCodeBackend({}, toolbox=toolbox)
+            backend._api, backend._request, backend._start_bridge = 2, request, lambda _tools: "http://127.0.0.1:1/mcp"
+            requests_made.clear()
+            backend._ensure_session_v2(tools)
+            self.assertEqual([rule["effect"] for rule in requests_made[0][2]["permissions"]], effects)
 
     def test_opencode_2_turn_follows_the_session_events(self):
         backend = OpenCodeBackend({"provider": "fake", "model": "scripted", "model_catalog": [{"provider": "fake", "model": "scripted", "context_window": 32000}]})

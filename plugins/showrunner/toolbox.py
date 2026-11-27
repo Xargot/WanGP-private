@@ -8,6 +8,8 @@ import json
 import math
 import re
 import time
+import shutil
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from typing import Any, Literal
 
@@ -15,8 +17,8 @@ from tqdm import tqdm
 
 from shared.utils.virtual_media import write_view
 
-from . import assemble, media, production as model, remake_groups, review, templates
-from .director import media_entries
+from . import assemble, media, production as model, remake_groups, review, take_inspection, templates
+from .director import CAMERA_EDIT_EXAMPLE, media_entries, production_read_arguments
 
 MEDIA_SETTINGS = model.MEDIA_SETTINGS
 _REFERENCE = re.compile(r"^(@|[a-z]+:[0-9a-f]{6,}$)")  # an @alias path or a Gallery media id
@@ -27,7 +29,7 @@ CUT_FAULTS = {"dropped": "The source cuts to another camera setup at this frame 
 CASTING_LINE = ("Some stories begin quietly, on an ordinary morning. Listen closely, and you will hear how this one goes, from the very first word "
                 "to the last.")
 SUMMARY = "Showrunner productions (music videos, films, ads, stories): read the production document, plan shots, render and judge takes, assemble the edit."
-GUIDE = """Read wangp://skills/showrunner/directing before directing a production: it is the method (planning, template choice, shooting, review, edit).
+GUIDE = """Follow the supplied Showrunner task guidance. For missing workflow details, read the relevant section of wangp://skills/showrunner/directing.
 
 - The production document is the plan: read `production` first and after long steps, and record every change with these actions.
 - Locked shots and cast members are the user's, and the user's verdicts override yours.
@@ -39,7 +41,8 @@ SHOT_ROLES = ("cast_shots", "shots_without_cast", "cast_shots_lip_synced", "lip_
 # How plan and add_shots name what render sends with each shot, beside the prompt format of its model.
 PICTURE_ORDER = ("Write each shot's prompt in the format its template's model has in prompt_guides. reference_pictures: the cast members whose "
                  "picture render gives each shot, in this order, as reference images (a model that numbers images counts a start or end image "
-                 "first): bind each to its picture in the prompt. A song slice or recorded line render keeps as the shot's soundtrack is no audio "
+                 "first): bind each to its picture in the prompt. Multiple pictures labeled with the same name show one person. "
+                 "A song slice or recorded line render keeps as the shot's soundtrack is no audio "
                  "reference: ask for the singer's or speaker's lips moving in sync instead.")
 
 
@@ -99,15 +102,17 @@ class ShowrunnerToolbox:
         plugin.register_deepy_action(self.list_productions, uses_gpu=False, summary="List the user's productions, one line each (to read one with production, and bring its files with import_media).")
         plugin.register_deepy_action(self.import_media, uses_gpu=False, summary="Copy files of another production (its cast pictures, voices, takes) into this one, ready to use.")
         plugin.register_deepy_action(self.plan, uses_gpu=False, summary="Write cast, style and shots in one call (keeps the user's shots) and validate their settings.", instead_of="wangp_io")
-        plugin.register_deepy_action(self.update_shot, uses_gpu=False, summary="Change fields of one shot (refused on locked shots or when the user changed it after your revision).")
+        plugin.register_deepy_action(self.update_shot, uses_gpu=False, example=CAMERA_EDIT_EXAMPLE, summary="Change fields of one shot (refused on locked shots or when the user changed it after your revision).")
         plugin.register_deepy_action(self.add_shots, uses_gpu=False, summary="Insert shots at a position (or at the end).")
         plugin.register_deepy_action(self.remove_shot, uses_gpu=False, summary="Remove a shot that is not locked.")
+        plugin.register_deepy_action(self.split_shot, uses_gpu=False, summary="Cut a shot in two: the second part continues the first and takes over its end picture (one model window holds an end picture).")
         plugin.register_deepy_action(self.move_shots, uses_gpu=False, summary="Move shots before another shot (or to the end).")
         plugin.register_deepy_action(self.cast, paths={"images": "read", "master": "read", "voice": "read"}, uses_gpu=False,
                                      summary="Add, update or remove a cast member: name, role, description, reference images, master image, voice description or sample.")
         plugin.register_deepy_action(self.speak, summary="Speak a shot's dialogue lines, each speaker in one voice for the whole production, and record the audio on the lines.")
         plugin.register_deepy_action(self.render, summary="Generate a take of each listed shot from its document settings, record it and return its media id.")
         plugin.register_deepy_action(self.record_take, paths={"media": "read"}, uses_gpu=False, summary="Record media you made another way as a take of a shot.")
+        plugin.register_deepy_action(self.inspect_take, summary="Inspect an existing video take against the brief and shot without rendering it again.")
         plugin.register_deepy_action(self.verdict, uses_gpu=False, summary="Record your inspection of a take: ok or not, a short note and the measured values.")
         plugin.register_deepy_action(self.edit, paths={"song": "read"}, uses_gpu=False,
                                      summary="Set the edit's sound and subtitles: soundtrack mode, the production's song, narration or score tracks, SRT files.")
@@ -152,6 +157,8 @@ class ShowrunnerToolbox:
         if self._own(ctx) is None or director.get("state") not in ("queued", "running", "pausing"):
             return None
         named = director.get("shots") or []
+        if director.get("task") == "message" and named:
+            return named
         return {"reshoot": named, "shoot": named or None, "review": []}.get(director.get("task"))
 
     def _only_the_fix(self, ctx, target, shots=(), what: str = "") -> None:
@@ -185,7 +192,8 @@ class ShowrunnerToolbox:
     def _warnings(self, production, shot_ids=None) -> list[str]:
         doc = production.snapshot()
         remake = [warning for shot in doc["shots"] if shot.get("source_range") and (shot_ids is None or shot["id"] in shot_ids) for warning in remake_groups.prompt_warnings(shot)]
-        return self._hold_lengths(production, doc, shot_ids) + templates.lint(doc, self._catalog(doc), shot_ids) + remake
+        stale = model.stale_shots(doc, [shot["id"] for shot in doc["shots"] if shot_ids is not None and shot["id"] not in shot_ids])
+        return self._hold_lengths(production, doc, shot_ids) + templates.lint(doc, self._catalog(doc), shot_ids) + remake + stale
 
     def _hold_lengths(self, production, doc: dict[str, Any], shot_ids=None) -> list[str]:
         """Every shot plays its whole take, on a length its model really makes, unless the user's settings let Deepy pick any length (`whole_take` says which shots this concerns)."""
@@ -223,7 +231,7 @@ class ShowrunnerToolbox:
             for painted in shot.get("painted_frames") or []:
                 painted.update(path=resolve(painted["path"]), source=resolve(painted["source"]))
             for line in shot.get("dialogue") or []:  # a line's audio while it is in its speaker's current voice
-                if line.get("audio") and line.get("voice") == voices.get((model.speaker(doc, line.get("speaker")) or {}).get("id")):
+                if line.get("audio") and (line.get("own") or line.get("voice") == voices.get((model.speaker(doc, line.get("speaker")) or {}).get("id"))):
                     line["audio"] = resolve(line["audio"])
                 else:
                     line.pop("audio", None), line.pop("duration_s", None)
@@ -241,32 +249,122 @@ class ShowrunnerToolbox:
 
     def _generation(self, ctx, target, shot: dict[str, Any], final: bool = False) -> dict[str, Any]:
         """A shot's settings as render sends them: the brief's format as a draft or final, media named the caller's way, the cast's pictures as references."""
-        size = self.showrunner.shot_size(target, target.snapshot(), shot, final=final)
+        doc = target.snapshot()
+        size = self.showrunner.shot_size(target, doc, shot, final=final)
         settings = {"template": shot["generation"].get("template", "gen_video"), "resolution": size,
                     **self._resolve_settings(ctx, target, shot["generation"].get("settings", {}))}  # the brief's format unless the shot sets its own
         if shot.get("source_range"):  # a shot made from a video follows its video's shape, whatever an older plan wrote
             settings["resolution"] = size
-        entry = templates.resolve(self._catalog(target.snapshot()), settings["template"])
-        settings.update(templates.planned_length(target.snapshot(), shot, entry))
-        pictures = self._cast_pictures(target.snapshot(), shot)
-        if entry is not None and entry["refs"] and pictures and not settings.get("image_refs") and entry["task"] not in templates.EDIT_TASKS:  # the cast's identity in every shot that shows them; a remake's shot takes its painted frames instead
-            settings["image_refs"] = [ctx.virtualize(str(target.resolve(path))) for path in pictures]
+        entry = templates.resolve(self._catalog(doc), settings["template"])
+        settings.update(templates.planned_length(doc, shot, entry))
+        templates.check_song_render_length(doc, shot, entry, settings)
+        pinned = templates.pinned_cast_photos(doc, shot, entry, settings)
+        photos = pinned or ([] if settings.get("image_refs") else templates.cast_reference_plan(doc, shot, entry))
+        if photos:
+            settings["image_refs"] = [ctx.virtualize(str(target.resolve(photo.path))) for photo in photos]
+            if isinstance(prompt := settings.get("prompt"), str):
+                settings["prompt"] = templates.with_cast_photo_bindings(prompt, photos, entry, pinned=bool(pinned))
         if entry is not None and entry["task"] == "edit_image" and entry.get("sized_by_ref") and settings.get("image_refs") and "video_prompt_type" not in settings:
             settings["video_prompt_type"] = "I"  # an illustrated page keeps the production's format: its references bring the cast, not their picture's size
-        if templates.model_speaks(target.snapshot(), shot, entry) and settings.get("prompt"):
-            settings["prompt"] = templates.with_spoken_lines(target.snapshot(), shot, entry, settings["prompt"])
-        lines = self._driving_lines(target.snapshot(), shot, entry)
+        if templates.model_speaks(doc, shot, entry) and settings.get("prompt"):
+            settings["prompt"] = templates.with_spoken_lines(doc, shot, entry, settings["prompt"])
+        lines = self._driving_lines(doc, shot, entry)
         if lines and not settings.get("audio_guide") and not shot.get("audio_slice"):  # several lines drive the shot one after the other
             paths = [target.resolve(line["audio"]) for line in lines]
             settings["audio_guide"] = ctx.virtualize(str(paths[0] if len(paths) == 1 else media.joined_audio(paths, target.folder / "media" / "slices")))
-        song = target.snapshot()["brief"].get("song")
-        if song and shot.get("audio_slice") and not settings.get("audio_guide") and entry is not None and (entry["audio"] or entry["soundtrack"]):  # a slice is of the song: render cuts it
-            settings["audio_guide"] = ctx.virtualize(str(target.resolve(song)))
+        song = doc["brief"].get("song")
+        if song and shot.get("audio_slice") and entry is not None and (entry["audio"] or entry["soundtrack"]):
+            song_guide = ctx.virtualize(str(target.resolve(song)))  # render cuts the shot's slice
+            if not settings.get("audio_guide"):
+                settings["audio_guide"] = song_guide
+            if entry["task"] in templates.VIDEO_TASKS and settings["audio_guide"] == song_guide and isinstance(prompt := settings.get("prompt"), str):
+                settings["prompt"] = templates.with_song_retake_prompt(doc, shot, prompt)
         if letters := templates.soundtrack_letters(shot, entry, settings):
             settings["audio_prompt_type"] = letters  # the driving audio as a kept soundtrack the picture follows, not a voice reference
         if entry is not None and entry.get("video_edit") and settings.get("video_mask"):
             settings["video_prompt_type"] = settings.get("video_prompt_type", "IVU").replace("U", "A")  # WanGP ignores a mask beside U
+        self._ends(ctx, target, shot, entry, settings)
         return settings
+
+    def _ends(self, ctx, target, shot: dict[str, Any], entry: dict[str, Any] | None, settings: dict[str, Any]) -> None:
+        """How the shot starts and ends, as its model takes them: its pictures (its own, or a frame of another shot's take, cut now) as image_start / image_end
+        with their letters, and one window long enough for an end picture to close the shot (WanGP puts an end picture at the end of the first window).
+        A continued shot's start, the end of the shot before it, is cut when it renders (_continuation)."""
+        doc = target.snapshot()
+        for key, link, word in (("image_start", "start_from", "start"), ("image_end", "end_on", "end")):
+            if shot.get(link):
+                other = model.find(doc["shots"], shot[link]["shot"], "shot")
+                take = model.chosen_take(other)
+                if take is None or take.get("kind") not in ("video", "image"):
+                    raise ValueError(f"{shot['id']} {word}s on a frame of {other['id']}, which has no take yet: render {other['id']} first.")
+                settings[key] = ctx.virtualize(str(self._take_frame(target, other, take, shot[link]["at"])))
+        wanted = "".join(letter for letter, used in (("S", settings.get("image_start")), ("V", shot.get("continues")), ("E", settings.get("image_end"))) if used)
+        if not wanted:
+            return
+        if entry is None or entry["task"] not in templates.VIDEO_TASKS:
+            raise ValueError(f"{shot['id']} starts or ends on a picture or another shot: only a video model does that.")
+        if missing := [letter for letter in wanted if letter not in entry["frames"]]:
+            words = {"S": "start on a picture", "E": "end on a picture", "V": "continue another shot"}
+            able = [item["label"] for item in self._catalog(doc) if item["task"] == entry["task"] and all(letter in item.get("frames", "") for letter in wanted)]
+            raise ValueError(f"{shot['id']}'s model ({entry['label']}) cannot {' or '.join(words[letter] for letter in missing)}" + (f": give it one that can, such as {able[0]}." if able else "."))
+        settings["image_prompt_type"] = wanted
+        if "E" in wanted and (largest := entry["window_max"] or entry["longest_frames"]):
+            first, step, fps = entry["take_frames"]
+            overlap = int(settings.get("sliding_window_overlap") or entry["overlap"]) if shot.get("continues") else 0
+            frames = math.ceil(model.take_length(doc, shot) * fps) + overlap
+            if frames > largest:
+                at = math.floor((largest - overlap) / fps * 10) / 10
+                raise ValueError(f"{shot['id']} ends on its end picture after {model.take_length(doc, shot):g} s, but its model holds one only in a window of {largest / fps:.1f} s: "
+                                 f"split it (split_shot at_s={at:g}), so that its second part continues the first and ends on the picture.")
+            settings["sliding_window_size"] = min(largest, max(int(settings.get("sliding_window_size") or entry["longest_frames"] or 0), first + -(-max(0, frames - first) // step) * step))
+
+    @staticmethod
+    def _take_frame(target, shot: dict[str, Any], take: dict[str, Any], at: str) -> Path:
+        """The first or last frame the edit plays of a shot's take (a picture take is its own frame)."""
+        path = target.resolve(take["path"])
+        if take.get("kind") == "image":
+            return path
+        fps, frames = float(take["fps"]), max(1, round(float(take["duration_s"]) * float(take["fps"])))
+        frame = round(model._trim_of(shot)[0] * fps) if at == "start" else round(model._plays_until(shot) * fps) - 1
+        return media.video_frame(path, min(max(0, frame), frames - 1), target.folder / "media" / "frames")
+
+    def _continuation(self, ctx, target, shot: dict[str, Any], entry: dict[str, Any], settings: dict[str, Any], song_slice: list[float] | None) -> int:
+        """A continued shot's start: the last frames the edit plays of the shot before it (its overlap, with their sound), as the video WanGP continues,
+        asked for the shot's own frames after them. Returns how many frames of the output are that start, which the take leaves out."""
+        doc = target.snapshot()
+        before = model.previous_shot(doc, shot)
+        if before is None:
+            raise ValueError(f"{shot['id']} continues the shot before it, but it opens the edit.")
+        take = model.chosen_take(before)
+        if take is None or take.get("kind") != "video":
+            raise ValueError(f"{shot['id']} continues {before['id']}, which has no video take yet: render {before['id']} first.")
+        fps = entry["take_frames"][2]
+        if abs(float(take["fps"]) - fps) > 0.01:
+            raise ValueError(f"{shot['id']} continues {before['id']}, made at {float(take['fps']):g} fps: give {shot['id']} the model of {before['id']}, or one that makes {float(take['fps']):g} fps.")
+        end = min(round(model._plays_until(before) * fps), round(float(take["duration_s"]) * fps))
+        shared = int(settings.get("sliding_window_overlap") or entry["overlap"])  # on its model's grid: the window then holds exactly the frames asked for after it
+        if (played := end - round(model._trim_of(before)[0] * fps)) < shared:  # the shared frames are frames the edit shows of it
+            raise ValueError(f"{shot['id']} continues {before['id']}, which plays {played} frames: fewer than the {shared} its model shares with the video it continues. "
+                             f"Make {before['id']} longer, or let {shot['id']} start on its own.")
+        clip = media.video_window(target.resolve(take["path"]), end - shared, shared, fps, target.folder / "media" / "continued")
+        if guide := settings.get("audio_guide"):  # WanGP reads the driving audio from the first shared frame: the shared frames' sound comes first, or the lips run early
+            folder, lead = target.folder / "media" / "slices", shared / fps
+            if song_slice and song_slice[0] >= lead:
+                guide = media.audio_slice(target.resolve(doc["brief"]["song"]), song_slice[0] - lead, song_slice[1], folder)
+            else:
+                guide = media.prefixed_audio(clip, ctx.resolve(guide), shared, fps, folder)  # a line, the user's recording: after the sound the shot before it ends on
+            settings["audio_guide"] = ctx.virtualize(str(guide))
+        first, step, _ = entry["take_frames"]  # one frame of the length is shared with the source; WanGP moves a length to its model's grid, which could make the take shorter than planned
+        length = math.ceil(model.take_length(doc, shot) * fps) + 1
+        settings.update(video_source=ctx.virtualize(str(clip)), sliding_window_overlap=shared, video_length=max(first, first + -(-max(0, length - first) // step) * step))
+        return shared
+
+    @staticmethod
+    def _new_frames(target, path: str | Path, shared: int) -> Path:
+        """A continuation's own frames, with their sound: WanGP's output without the `shared` frames of the video it continued."""
+        facts = media.probe(path)
+        frames = round(float(facts["duration_s"]) * float(facts["fps"]))
+        return media.video_window(path, shared, frames - shared, float(facts["fps"]), target.folder / "media" / "parts")
 
     @staticmethod
     def _driving_lines(doc: dict[str, Any], shot: dict[str, Any], entry: dict[str, Any] | None, spoken: bool = True) -> list[dict[str, Any]]:
@@ -275,6 +373,8 @@ class ShowrunnerToolbox:
         lines = model.spoken_lines(doc, shot) if spoken else shot.get("dialogue") or []
         if entry is None or model.on_the_song(doc) or templates.model_speaks(doc, shot, entry):  # on a cut that plays the song, lines are lyrics: the song drives the lips, they only give the subtitles
             return []
+        if doc["brief"].get("voices_from_model") and templates.speaks_its_lines(entry):  # the video model says lines, nobody records them: only the user's own recordings drive the shot
+            lines = [line for line in lines if line.get("own") and line.get("audio")]
         shown = [line for line in lines if line.get("speaker") in shot.get("cast", [])]
         return shown if entry["soundtrack"] and not entry["audio"] else shown or lines if entry["audio"] else []
 
@@ -283,13 +383,40 @@ class ShowrunnerToolbox:
         settings, doc = self._generation(ctx, target, shot, final), target.snapshot()
         return self.showrunner.with_cast_loras(doc, shot, templates.resolve(self._catalog(doc), settings["template"]), settings)
 
+    @staticmethod
+    def _slice_song(ctx, target, doc: dict[str, Any], shot: dict[str, Any], settings: dict[str, Any]) -> list[float] | None:
+        """A guide pointing at the production song plays the shot's excerpt. A separate recording already has its own time base."""
+        song, guide = target.resolve(doc["brief"].get("song")), settings.get("audio_guide")
+        if song is None or not guide or ctx.resolve(guide).resolve() != song.resolve():
+            return None
+        part = shot.get("audio_slice")
+        if part is None:
+            if doc["edit"]["audio_mode"] not in ("song", "mix"):
+                return None
+            place = next((item for item in model.timeline(doc) if item["shot"] == shot["id"]), None)
+            if place is None:
+                raise ValueError(f"{shot['id']} is outside the edit: set its audio_slice to choose the part of the song to shoot.")
+            start = round(float(doc["edit"].get("song_start_s") or 0.0) + place["start_s"] - model._trim_of(shot)[0], 3)
+            if start < 0:
+                raise ValueError(f"{shot['id']}'s trim would start its take before the song: set its audio_slice or change its trim.")
+            part = [start, round(start + model.take_length(doc, shot), 3)]
+        start, end = part
+        settings["audio_guide"] = ctx.virtualize(str(media.audio_slice(song, start, end, target.folder / "media" / "slices")))
+        return part
+
     def _validate(self, ctx, target, shot_ids: list[str]) -> tuple[list[str], dict[str, dict[str, float | None]]]:
         """The listed shots' settings checked as render will send them (drawn and locked shots skipped): their problems, one line per shot ("s4: ..."),
         and what they will render at as the validator measures it, {size: {shot: seconds}}."""
         problems, batch = [], []
-        for shot in [item for item in target.snapshot()["shots"] if item["id"] in shot_ids and not item["locked"] and item["generation"].get("template") != templates.DRAWN]:
+        doc = target.snapshot()
+        for shot in [item for item in doc["shots"] if item["id"] in shot_ids and not item["locked"] and item["generation"].get("template") != templates.DRAWN]:
+            if issue := model.song_range_issue(shot):
+                problems.append(issue)
+                continue
             try:
-                batch.append((shot["id"], self._generation_with_loras(ctx, target, shot)[0]))
+                settings, _ = self._generation_with_loras(ctx, target, shot)
+                self._slice_song(ctx, target, doc, shot, settings)
+                batch.append((shot["id"], settings))
             except Exception as error:
                 problems.append(f"{shot['id']}: {error}")
         found, renders = self._check_settings(ctx, batch) if batch else ([], {})
@@ -361,12 +488,15 @@ class ShowrunnerToolbox:
             return result
         if section == "shot":  # read before a reshoot or a new prompt: the user's rules for its template go with it
             result = {"revision": doc["revision"], "shot": model.find(doc["shots"], shot, "shot")}
+            catalog = self._catalog(doc)
             rules = self.showrunner.host.prompt_rules()
-            if rules and (entry := templates.shot_entry(doc, result["shot"], self._catalog(doc))) and (text := rules.get(name := templates.entry_name(entry))):
+            if rules and (entry := templates.shot_entry(doc, result["shot"], catalog)) and (text := rules.get(name := templates.entry_name(entry))):
                 result.update(user_prompt_rules={name: text}, user_prompt_rules_note=templates.PROMPT_RULES_NOTE)
+            if warnings := templates.reference_warnings(doc, catalog, [result["shot"]["id"]]):
+                result["warnings"] = warnings
             return result
         if section == "timeline":  # before assembling: what assemble would warn about, while it costs no version
-            warnings = self._music_warnings(target, target.snapshot(), model.cut_length(doc)) + model.cut_lines(doc) + model.singing_without_song(doc) + model.song_drift(doc) + model.song_words(doc) + model.missing_ends(doc) + self._length_warning(doc)
+            warnings = self._music_warnings(target, target.snapshot(), model.cut_length(doc)) + model.cut_lines(doc) + model.singing_without_song(doc) + model.song_drift(doc) + model.song_words(doc) + model.missing_ends(doc) + self._length_warning(doc) + model.stale_shots(doc)
             return {"revision": doc["revision"], "total_s": model.cut_length(doc), "timeline": model.timeline(doc), **({"warnings": warnings} if warnings else {})}
         if section == "full":
             size = len(json.dumps(doc, default=str))
@@ -470,6 +600,8 @@ class ShowrunnerToolbox:
         response = {"revision": target.doc["revision"], "results": results}
         added = [shot_id for result in results for shot_id in result.get("shots", [])]
         warnings = self._warnings(target, added or (None if shots else [])) + templates.places_missing(target.snapshot(), self._catalog(target.snapshot()))  # a plan of the cast alone leaves the shots as they are
+        if shots is not None:
+            warnings += model.song_drift(target.snapshot())
         if shots or not (cast or style or outline):
             warnings += self._script_warnings(ctx, target)
         if warnings:
@@ -498,8 +630,8 @@ class ShowrunnerToolbox:
             if shot["id"] not in shot_ids or (entry := templates.shot_entry(doc, shot, catalog)) is None:
                 continue
             names.append(templates.entry_name(entry))
-            if entry["refs"] and entry["task"] not in templates.EDIT_TASKS and not shot["generation"].get("settings", {}).get("image_refs") and (shown := self._pictured_cast(doc, shot)):
-                pictures[shot["id"]] = [member["name"] for member, _ in shown]  # as _generation sends them
+            if photos := templates.cast_reference_plan(doc, shot, entry):
+                pictures[shot["id"]] = [photo.member["name"] + (f" ({photo.purpose})" if photo.purpose else "") for photo in photos]
         guides = self._guides(catalog, names)
         return {"prompt_guides": guides, **({"reference_pictures": pictures, "reference_pictures_note": PICTURE_ORDER} if pictures else {})} if guides else {}
 
@@ -511,16 +643,30 @@ class ShowrunnerToolbox:
     def update_shot(self, ctx, production: str, shot: str, fields: dict[str, Any], revision: int | None = None) -> dict[str, Any]:
         """fields: any of title, section, intent, camera, cast, dialogue, duration_s, audio_slice, generation (settings are merged; null removes one), status, included, chosen_take,
         trim [start_s, end_s], speed (0.25 to 4, how fast the take plays in the edit; trim stays in seconds of the take), sound (false: the take plays silent),
-        transition {type: cut|crossfade|fade_black|fade_white, duration_s}, notes. revision: the one you last read, which guards
-        against the user's edits since then, never against your own or the system's writes: one revision serves a batch of calls. Changed settings or cast are validated again."""
+        transition {type: cut|crossfade|fade_black|fade_white, duration_s}, notes, continues (true: it goes on from the end of the shot before it in the edit, the
+        overlap frames shared and left out of its take; no start picture then), start_from / end_on ({shot, at: start|end}: it starts or ends on that frame of
+        another shot's take, cut when it renders; null removes it). Its own start or end picture: generation settings image_start / image_end. revision: the one you last read, which guards
+        against the user's edits since then, never against your own or the system's writes: one revision serves a batch of calls. Changed settings or cast are validated again.
+        For a camera-only edit, set fields.camera and update the camera wording in fields.generation.settings.prompt in the same call.
+        Confirm both values with the returned next_call. Preserve the rest of the prompt and settings."""
         target = self._production(ctx, production)
         self._only_the_fix(ctx, target, [shot])
+        if self._fixing(ctx, target) is not None:
+            saved = model.find(target.snapshot()["shots"], shot, "shot")
+            canonical = model._generation_fields(fields)
+            timing = canonical.get("generation") or {}
+            timing = timing.get("settings") or {} if isinstance(timing, dict) else {}
+            if (any(key in canonical and canonical[key] != saved.get(key) for key in ("duration_s", "trim", "audio_slice", "audio_part"))
+                    or any(key in timing and timing[key] != saved["generation"]["settings"].get(key) for key in ("video_length", "duration_seconds", "force_fps"))):
+                raise ValueError("A focused Fix keeps the shot's timing. Edit duration, trim, or song cue on the Board before running the fix again.")
         if isinstance(fields.get("generation"), dict) and isinstance(fields["generation"].get("settings"), dict):
             fields = {**fields, "generation": {**fields["generation"], "settings": self._portable(ctx, target, fields["generation"]["settings"])}}
         result = self._apply(target, [{"op": "update_shot", "shot": shot, "fields": fields, "revision": revision}], revision)
-        problems, renders = self._validate(ctx, target, [shot]) if {"generation", "cast"} & set(fields) else ([], {})
+        problems, renders = self._validate(ctx, target, [shot]) if {"generation", "cast", "continues", "start_from", "end_on"} & set(fields) else ([], {})
         warnings = self._warnings(target, [shot]) + problems
-        return {"revision": target.doc["revision"], **result[0], **({"warnings": warnings} if warnings else {}), **({"renders": renders} if renders else {})}
+        next_call = {"tool": "wangp_plugins", "arguments": production_read_arguments(target.id, shot=shot)}
+        return {"revision": target.doc["revision"], **result[0], "next_call": next_call,
+                **({"warnings": warnings} if warnings else {}), **({"renders": renders} if renders else {})}
 
     def add_shots(self, ctx, production: str, shots: list[dict[str, Any]], position: int | None = None) -> dict[str, Any]:
         """Insert shots (same fields as plan) at a zero-based position, or at the end."""
@@ -533,6 +679,19 @@ class ShowrunnerToolbox:
         problems, renders = self._validate(ctx, target, result[0]["shots"])
         warnings = self._warnings(target, result[0]["shots"]) + problems + ([] if target.snapshot()["deliverables"] else self._script_warnings(ctx, target))  # a shot added to a finished film is about that shot
         return {"revision": target.doc["revision"], **result[0], **({"warnings": warnings} if warnings else {}), **({"renders": renders} if renders else {}), **self._prompt_guides(target, result[0]["shots"])}
+
+    def split_shot(self, ctx, production: str, shot: str, at_s: float, revision: int | None = None) -> dict[str, Any]:
+        """Cut a shot in two at at_s seconds of its plan. The new second part continues the first (continues: true) and takes over its end picture or
+        frame and its part of the song; the first keeps its start, dialogue and takes. A shot that ends on a picture after more than one model window
+        is rendered this way: render the first part, then the second."""
+        target = self._production(ctx, production)
+        self._only_the_fix(ctx, target, [shot])
+        result = self._apply(target, [{"op": "split_shot", "shot": shot, "at_s": at_s, "revision": revision}], revision)
+        if (fixing := self._fixing(ctx, target)) is not None:  # the second part belongs to the fix of the first
+            target.apply([{"op": "director", "fields": {"shots": [*fixing, *result[0]["shots"]]}}], by="system", record=False)
+        problems, renders = self._validate(ctx, target, [shot, *result[0]["shots"]])
+        warnings = self._warnings(target, [shot, *result[0]["shots"]]) + problems
+        return {"revision": target.doc["revision"], **result[0], **({"warnings": warnings} if warnings else {}), **({"renders": renders} if renders else {})}
 
     def remove_shot(self, ctx, production: str, shot: str, revision: int | None = None) -> dict[str, Any]:
         target = self._production(ctx, production)
@@ -581,12 +740,22 @@ class ShowrunnerToolbox:
             self._apply(target, [{"op": "update_cast", "cast": cast_id, "fields": fields}])
         return {"revision": target.doc["revision"], "cast": cast_id}
 
+    def _require_shoot(self, ctx, target) -> None:
+        doc = target.snapshot()
+        if not doc["brief"]["plan_first"] or not model.plan_awaits_shoot(doc):
+            return
+        director = doc["director"]
+        if director.get("task") in ("shoot", "reshoot") and director.get("shots") and self._fixing(ctx, target) is not None:
+            return  # _only_the_fix enforces the selected shots; the full plan still awaits approval.
+        raise ValueError("The plan is saved for review. Stop here and ask the user to review the storyboard and press Shoot.")
+
     def render(self, ctx, production: str, shots: list[str], new_seed: bool | int = False, final: bool = False) -> dict[str, Any]:
         """Generate one take per listed shot, in order, from the shot's generation (template + settings), and record it. Returns each take's media id
-        to inspect; record a verdict afterwards. new_seed: true draws a new seed instead of the settings' one; a number is the seed to use.
+        and inspection evidence. A take that needs human review ends the director task. new_seed: true draws a new seed instead of the settings' one; a number is the seed to use.
         final: at the brief's target resolution when it has a draft one, with the seed of the shot's take; only when the user asks for it."""
         target = self._production(ctx, production)
         self._only_the_fix(ctx, target, shots)
+        self._require_shoot(ctx, target)
         if target.doc["stage"] in ("planning", "review"):  # a plan the user chose not to review goes on to its shoot
             target.apply([{"op": "stage", "stage": "shooting"}], by="system", record=False)
         renders, covered = [], {}  # covered: shots another shot's render already gave a take in this call
@@ -602,6 +771,7 @@ class ShowrunnerToolbox:
             if self.showrunner.director.note_waiting(production) and index:
                 renders.append({"stopped": True, "not_rendered": shots[index:], "note": "the user just wrote to you: read it, then decide what to render"})
                 break
+            self._require_shoot(ctx, target)
             render = self.render_shot(ctx, target, shot_id, new_seed, index, len(shots), final=final, requested=shots)
             covered.update({item["shot"]: shot_id for item in render.get("rendered_with") or []})
             if render.get("paused"):
@@ -610,8 +780,18 @@ class ShowrunnerToolbox:
             if render.get("error"):  # what the user's Render now writes too: the Board shows it under the shot
                 target.apply([{"op": "log", "text": f"Render of {shot_id} failed: {render['error']}"}], by="system", record=False)
             renders.append(render)
+            needs_review = False
+            for item in [render, *(render.get("rendered_with") or [])]:
+                if item.get("take"):
+                    self._inspect_rendered_take(ctx, target, item)
+                    if self._hold_for_inconclusive_take(ctx, target, item):
+                        needs_review = True
+                        break
+            if needs_review:
+                break
         ctx.progress(done=len(renders), total=len(shots), text="Rendered", force=True)
-        return {"revision": target.doc["revision"], "renders": renders}
+        stale = model.stale_shots(target.snapshot(), shots)  # shots made from these, which their new takes no longer join
+        return {"revision": target.doc["revision"], "renders": renders, **({"now_stale": stale} if stale else {})}
 
     def render_shot(self, ctx, target, shot_id: str, new_seed: bool | int = False, index: int = 0, total: int = 1, by: str = "deepy", final: bool = False,
                     requested: list[str] | tuple[str, ...] = ()) -> dict[str, Any]:
@@ -621,6 +801,8 @@ class ShowrunnerToolbox:
         shot = model.find(target.snapshot()["shots"], shot_id, "shot")
         if shot["locked"] and by == "deepy":
             return {"shot": shot_id, "error": "locked by the user"}
+        if issue := model.song_range_issue(shot):
+            return {"shot": shot_id, "error": issue}
         if shot["generation"].get("template") == templates.DRAWN:
             return {"shot": shot_id, "error": "a drawn shot: draw it with draw_svg and record it with record_take (or record_take card=...)"}
         doc = target.snapshot()
@@ -653,12 +835,13 @@ class ShowrunnerToolbox:
         follows = model.chosen_take(shot) if final and not new_seed else None
         if follows is not None and follows.get("kind", "video") == "video" and (seed := media.generation_seed(target.resolve(follows["path"]))) is not None:
             settings["seed"] = seed  # the take you approved at its draft size
-        song = target.resolve(target.snapshot()["brief"].get("song"))
-        if shot.get("audio_slice") and song is not None and settings.get("audio_guide") == ctx.virtualize(str(song)):
-            start_s, end_s = shot["audio_slice"]  # the song drives the shot: its own slice, not the song from the start
-            settings["audio_guide"] = ctx.virtualize(str(media.audio_slice(song, float(start_s), float(end_s), target.folder / "media" / "slices")))
-        elif settings.get("audio_guide") and shot.get("duration_s"):  # a line shorter than its shot: silence after it, or the model invents more speech
+        song_slice = self._slice_song(ctx, target, doc, shot, settings)
+        if not song_slice and not shot.get("audio_slice") and settings.get("audio_guide") and shot.get("duration_s"):  # an independent recording sets its shot's length
             guide = ctx.resolve(settings["audio_guide"])
+            if (part := shot.get("audio_part")) and (shot["generation"].get("settings") or {}).get("audio_guide"):  # a part of a split shot: its seconds of the shot's audio
+                end_s = float(part[1]) if part[1] is not None else media.probe(guide)["duration_s"]
+                guide = media.audio_slice(guide, float(part[0]), end_s, target.folder / "media" / "slices")
+                settings["audio_guide"] = ctx.virtualize(str(guide))
             spoken = media.probe(guide)["duration_s"] or 0.0
             start, end = (list(shot.get("trim") or [0.0, None]) + [None, None])[:2]
             if end is not None and end < spoken + 0.1:  # a trim from an older, shorter line (a new voice, a rewritten line) would cut the end of this one
@@ -672,13 +855,26 @@ class ShowrunnerToolbox:
             elif spoken > float(shot["duration_s"]):  # the edit ends a take at its planned length: the shot must hold its whole line
                 target.apply([{"op": "update_shot", "shot": shot_id, "fields": {"duration_s": round(spoken + 0.1, 2)}}], by="system", record=False)
                 shot = model.find(target.snapshot()["shots"], shot_id, "shot")
-            settings.update(templates.planned_length(target.snapshot(), shot, entry))
+            settings.update(templates.planned_length(target.snapshot(), shot, entry, for_render=True))
         if not str(settings.get("prompt") or "").strip():
             return {"shot": shot_id, "error": "the shot's settings have no prompt"}
-        if new_seed:
+        shared = 0
+        if shot.get("continues"):
+            try:
+                shared = self._continuation(ctx, target, shot, entry, settings, song_slice)
+            except ValueError as error:
+                return {"shot": shot_id, "error": str(error)}
+        doc = target.snapshot()
+        timed_shot = {**shot, "audio_slice": song_slice} if song_slice else shot
+        templates.check_song_render_length(doc, timed_shot, entry, settings, shared_frames=shared)
+        links = model.frame_links(doc, shot)  # what it is made from, to tell when one of them changes
+        if new_seed is not False:
             settings["seed"] = -1 if new_seed is True else int(new_seed)
         ctx.progress(done=index, total=total, text=f"Rendering {shot_id} ({index + 1}/{total})", force=True)
-        target.apply([{"op": "update_shot", "shot": shot_id, "fields": {"status": "rendering"}}], by=by, record=False)
+        fields = {"status": "rendering"}
+        if song_slice and not shot.get("audio_slice"):
+            fields["audio_slice"] = song_slice  # keep the take anchored to its song position for subsequent edits and splits
+        target.apply([{"op": "update_shot", "shot": shot_id, "fields": fields}], by=by, record=False)
         started = time.time()
         try:
             response = ctx.call("wangp_generate", {"settings": settings})
@@ -686,7 +882,7 @@ class ShowrunnerToolbox:
         except Exception as error:
             target.apply([{"op": "update_shot", "shot": shot_id, "fields": {"status": "failed"}}], by=by, record=False)
             return {"shot": shot_id, "error": str(error)}
-        entries = media_entries(response)
+        entries, short = media_entries(response), ""
         if not entries:
             target.apply([{"op": "update_shot", "shot": shot_id, "fields": {"status": "failed"}}], by=by, record=False)
             result = (response.get("result") or {}) if isinstance(response, dict) else {}
@@ -696,14 +892,21 @@ class ShowrunnerToolbox:
         try:
             path = ctx.resolve(entry["path"])  # tool results name files as the caller does
             used = entry.get("settings") if isinstance(entry.get("settings"), dict) else settings
-            take = self.showrunner.add_take(target.id, shot_id, path, by=by, settings=self._real_paths(ctx, used), media_id=entry.get("media_id") if by == "deepy" else None, gpu_s=generated, base_loras=base_loras, tier=tier)
+            if shared:  # WanGP returns the shot it continued followed by the new frames: the take is the new frames, as the edit plays them
+                path = str(self._new_frames(target, path, shared))
+                facts, planned = media.probe(path), model.take_length(target.snapshot(), shot)
+                if (facts["duration_s"] or 0.0) < planned - 1.5 / float(facts["fps"]):  # its model's frame grid gave fewer frames than asked: said, not hidden
+                    short = f"{shot_id} came out {facts['duration_s']:.2f} s long without the frames it shares with the shot before it, shorter than its {planned:g} s: its end is cut short in the edit."
+            take = self.showrunner.add_take(target.id, shot_id, path, by=by, settings=self._real_paths(ctx, used), media_id=entry.get("media_id") if by == "deepy" and not shared else None, gpu_s=generated,
+                                            base_loras=base_loras, tier=tier, links=links)
         except Exception as error:  # the media exists: report it with the shot and render the next shots
             target.apply([{"op": "update_shot", "shot": shot_id, "fields": {"status": "failed"}}], by=by, record=False)
             return {"shot": shot_id, "media_id": entry.get("media_id"), "error": f"the take could not be recorded ({error}): record it with record_take"}
         target.apply([{"op": "budget", "gpu_seconds": time.time() - started}], by="system", record=False)
         heard = self.showrunner.hear_take(target, shot_id, take["take"], listening=lambda: ctx.progress(done=index, total=total, text=f"Listening to {shot_id} ({index + 1}/{total})", force=True))
         measured = {key: value for key, value in self.check_take(ctx, target.id, shot_id, take["take"]).items() if key in ("ok", "cut_faults", "edge_bands")} if shot.get("source_range") else None  # a remake's take against its source
-        return {"shot": shot_id, "take": take["take"], "media_id": entry.get("media_id"), "path": ctx.virtualize(path), "duration_s": take.get("duration_s"), "size": f"{take.get('width')}x{take.get('height')}", **({"heard": heard} if heard else {}), **({"check": measured} if measured else {}),
+        # a continuation's media id would be WanGP's whole output, the shot it continued included: it is inspected by its path
+        return {"shot": shot_id, "take": take["take"], "media_id": None if shared else entry.get("media_id"), "path": ctx.virtualize(path), "duration_s": take.get("duration_s"), "size": f"{take.get('width')}x{take.get('height')}", **({"warning": short} if short else {}), **({"heard": heard} if heard else {}), **({"check": measured} if measured else {}),
                         **{key: response[key] for key in ("cut_times_seconds", "canvas") if isinstance(response, dict) and key in response}}
 
     def _keep_source(self, ctx, target, shot: dict[str, Any], doc: dict[str, Any], by: str) -> dict[str, Any]:
@@ -853,7 +1056,7 @@ class ShowrunnerToolbox:
                 continue
             if made:
                 voices.append({"cast": member["id"], "name": member["name"], "voice": ctx.virtualize(str(target.resolve(voice)))})
-            if line.get("audio") and line.get("voice") == voice and not new_take and target.resolve(line["audio"]).is_file():
+            if line.get("audio") and (line.get("own") or line.get("voice") == voice and not new_take) and target.resolve(line["audio"]).is_file():  # the user's recording is never replaced
                 spoken.append({"shot": shot, "line": index, "speaker": member["name"], "path": ctx.virtualize(str(target.resolve(line["audio"]))),
                                "duration_s": line.get("duration_s"), "kept": True})
                 continue
@@ -912,16 +1115,7 @@ class ShowrunnerToolbox:
 
     @staticmethod
     def _pictured_cast(doc: dict[str, Any], shot: dict[str, Any]) -> list[tuple[dict[str, Any], str]]:
-        """Each cast member the shot shows with one picture of them: the look worn in the shot's sequence, else the master, else the first picture."""
-        members = {member["id"]: member for member in doc["cast"]}
-        def picture(member):
-            look = model.look_for(member, shot)
-            return look["master"] if look else member.get("master") or (member.get("images") or [None])[0]
-        return [(members[cast_id], path) for cast_id in shot.get("cast") or [] if cast_id in members and (path := picture(members[cast_id]))]
-
-    @classmethod
-    def _cast_pictures(cls, doc: dict[str, Any], shot: dict[str, Any]) -> list[str]:
-        return [path for _, path in cls._pictured_cast(doc, shot)]
+        return model.pictured_cast(doc, shot)
 
     @staticmethod
     def _portable(ctx, target, settings: dict[str, Any]) -> dict[str, Any]:
@@ -967,6 +1161,7 @@ class ShowrunnerToolbox:
         chosen take shows dimmed behind the words, or an image or video)."""
         target = self._production(ctx, production)
         self._only_the_fix(ctx, target, [shot])
+        self._require_shoot(ctx, target)
         if model.find(target.snapshot()["shots"], shot, "shot")["locked"]:
             raise ValueError(f"Shot {shot} is locked by the user: leave it as it is.")
         if card:
@@ -980,7 +1175,74 @@ class ShowrunnerToolbox:
             self._end_after_line(target, shot)
         else:
             raise ValueError("Give the media to record, or a card to draw.")
-        return {"revision": target.doc["revision"], "shot": shot, "take": result["take"], "duration_s": result.get("duration_s"), "path": ctx.virtualize(str(target.resolve(result["path"])))}
+        item = {"shot": shot, "take": result["take"], "duration_s": result.get("duration_s"), "path": ctx.virtualize(str(target.resolve(result["path"])))}
+        self._inspect_rendered_take(ctx, target, item)
+        self._hold_for_inconclusive_take(ctx, target, item)
+        return {"revision": target.doc["revision"], **item}
+
+    def inspect_take(self, ctx, production: str, shot: str, take: str | None = None) -> dict[str, Any]:
+        """Review a saved video against the production requirements and record the evidence on that take."""
+        target = self._production(ctx, production)
+        self._only_the_fix(ctx, target, [shot])
+        recorded = model.find(target.snapshot()["shots"], shot, "shot")
+        item = {"shot": shot, "take": take or recorded.get("chosen_take")}
+        self._inspect_rendered_take(ctx, target, item)
+        if "inspection" not in item:
+            raise ValueError("A video take is needed for this inspection.")
+        self._hold_for_inconclusive_take(ctx, target, item)
+        return item
+
+    def _hold_for_inconclusive_take(self, ctx, target, item):
+        evidence = item.get("inspection") or {}
+        if evidence.get("outcome") != "review" or ctx.cancelled() or self._own(ctx) is None:
+            return False
+        shot = model.find(target.snapshot()["shots"], item["shot"], "shot")
+        take = model.find(shot["takes"], item["take"], "take")
+        if (take.get("verdict") or {}).get("by") == "user":
+            return False
+        return self.showrunner.director.hold_for_take_review(target.id, shot["id"], take["id"], evidence["note"])
+
+    def _inspect_rendered_take(self, ctx, target, item):
+        doc = target.snapshot()
+        shot = model.find(doc["shots"], item["shot"], "shot")
+        take = model.find(shot["takes"], item["take"], "take")
+        if take.get("kind") != "video" or take.get("kept_source"):
+            return
+        brief, director = doc["brief"], doc["director"]
+        requirements = {key: shot.get(key) for key in ("title", "intent", "camera", "notes", "dialogue", "duration_s", "continues", "end_on")}
+        requirements["script"] = brief.get("script")
+        requirements["rendered_duration_s"] = take.get("duration_s")
+        requirements["driving_audio"] = bool(shot.get("audio_slice") or (take.get("settings") or {}).get("audio_guide"))
+        requirements["song_replaces_take_audio"] = model.on_the_song(doc)
+        requirements["dialogue_in_take"] = bool(not requirements["song_replaces_take_audio"] and shot.get("dialogue") and (
+            requirements["driving_audio"] or (
+                brief.get("voices_from_model") and templates.model_speaks(doc, shot, templates.shot_entry(doc, shot, self._catalog(doc)))
+            )
+        ))
+        requirements["brief"] = {key: brief.get(key) for key in ("text", "language", "style")}
+        requirements["cast"] = [{key: member.get(key) for key in ("name", "description")} for member in doc["cast"] if member["id"] in shot["cast"]]
+        named = director.get("shots") or []
+        if director.get("state") in ("running", "queued") and (not named or shot["id"] in named):
+            requirements["user_note"] = director.get("message")
+        pictured = self._pictured_cast(doc, shot)
+        rendered_refs = (take.get("settings") or {}).get("image_refs")
+        if isinstance(rendered_refs, list) and rendered_refs:
+            # Use one reference per cast member, as before, and prefer an image used in this take.
+            recorded_paths = [target.resolve(path).resolve() for path in rendered_refs if isinstance(path, str) and path]
+            for index, (member, fallback) in enumerate(pictured):
+                paths = [fallback, member.get("master"), *(member.get("images") or [])]
+                paths.extend(look.get("master") for look in member.get("looks") or [])
+                member_paths = {target.resolve(path).resolve() for path in paths if path}
+                pictured[index] = (member, next((str(path) for path in recorded_paths if path in member_paths), fallback))
+        references = [(member["name"], ctx.virtualize(str(target.resolve(path)))) for member, path in pictured]
+        source = ctx.virtualize(str(target.resolve(take["path"])))
+        ctx.progress(text=f"Inspecting {shot['id']} {take['id']}", force=True)
+        song_checks = take_inspection.inspect_song(ctx, source, doc, shot, take,
+                                                    lambda: self._inspection_stem(ctx, target, brief["song"]))
+        evidence = take_inspection.inspect(ctx, source, take, requirements, references, song_checks=song_checks)
+        self._apply(target, [{"op": "inspect_take", "shot": shot["id"], "take": take["id"], "path": take["path"],
+                              "created": take["created"], "inspection": evidence}], by="system")
+        item["inspection"] = evidence
 
     def _end_after_line(self, target, shot_id: str) -> None:
         """A speaking take recorded from elsewhere ends shortly after its line, as render's do: speaking models fill the rest with invented
@@ -1033,8 +1295,10 @@ class ShowrunnerToolbox:
         return [f"The music stops at {max(ends):.1f} s and the video runs to {duration_s:.1f} s. Make it as long as the cut (a longer score or song, a track for the tail) or tell the user plainly."]
 
     def edit(self, ctx, production: str, audio_mode: Literal["song", "clips", "mix"] | None = None, song: str | None = None, song_start_s: float | None = None,
-             tracks: list[dict[str, Any]] | None = None, subtitles: list[dict[str, Any]] | None = None, overlays: list[dict[str, Any]] | None = None, level_voices: bool | None = None, voices_from_model: bool | None = None) -> dict[str, Any]:
-        """Set the edit's sound, subtitles and text. voices_from_model: only when the user asks in words, switches the brief's Voices: true, the video model says the lines with nothing recorded first; false, they are recorded first again. level_voices: when the user asks, brings the shots whose lines their video model says to one level in the export (with the brief's Voices on the video model). audio_mode: song (the production's song alone), clips (each take's own sound: dialogue, effects) or
+             tracks: list[dict[str, Any]] | None = None, subtitles: list[dict[str, Any]] | None = None, overlays: list[dict[str, Any]] | None = None, level_voices: bool | None = None, voices_from_model: bool | None = None,
+             song_subtitles: bool | None = None) -> dict[str, Any]:
+        """Set the edit's sound, subtitles and text. song_subtitles: only when the user asks, the lyrics of a cut that plays the song as a subtitle track (off by default: a music
+        video carries no subtitles). voices_from_model: only when the user asks in words, switches the brief's Voices: true, the video model says the lines with nothing recorded first; false, they are recorded first again. level_voices: when the user asks, brings the shots whose lines their video model says to one level in the export (with the brief's Voices on the video model). audio_mode: song (the production's song alone), clips (each take's own sound: dialogue, effects) or
         mix (both). song: a song you made (media id or path) becomes the production's song, analysed for bars and sections. tracks:
         [{media, start_s, gain_db, in_s, out_s, fade_in_s, fade_out_s}] narration, voice-over or score laid over the edit, replacing the current tracks (a score under speech sits
         around -12 dB; in_s and out_s: the part of the file it plays; keep what `production` lists for tracks you leave as they are); [{shot, line, gain_db}] lays a line spoken with `speak` from its shot's start (start_s to place it elsewhere). subtitles: [{media, language}] SRT files, kept as removable tracks. overlays: text or pictures over the cut, replacing
@@ -1049,7 +1313,7 @@ class ShowrunnerToolbox:
                 raise ValueError("A music video's words follow its song and an illustrated story's its narrator, so the video model cannot say them here: tell the user.")
             if templates.voicing_template(target.snapshot(), self._catalog(target.snapshot()), False) is None:
                 raise ValueError("None of the user's video templates can say lines, so they stay recorded first: tell the user.")
-        fields = {key: value for key, value in {"audio_mode": audio_mode, "song_start_s": song_start_s, "level_voices": level_voices}.items() if value is not None}
+        fields = {key: value for key, value in {"audio_mode": audio_mode, "song_start_s": song_start_s, "level_voices": level_voices, "song_subtitles": song_subtitles}.items() if value is not None}
         if tracks is not None:
             fields["audio_tracks"] = [self._track(ctx, target, track) for track in tracks]
         if subtitles is not None:
@@ -1136,6 +1400,27 @@ class ShowrunnerToolbox:
         ctx.progress(text="Isolating the song's voice")
         made = (ctx.call("wangp_postprocess", {"media": ctx.virtualize(str(song)), "action": "remove_background", "arguments": {}}).get("result") or {}).get("generated_files") or []
         return ctx.resolve(made[0]) if made else None
+
+    def _inspection_stem(self, ctx, target, song_path: str) -> Path | None:
+        from shared.utils.download import download_def_missing_files, query_audio_background_replacement_download_def
+
+        song = target.resolve(song_path)
+        sibling = song.with_name(f"{song.stem}_post.wav")
+        if sibling.is_file():
+            return sibling
+        cache = target.folder / "cache" / f"vocals-{media.cache_key(song)}.wav"
+        if cache.is_file():
+            return cache
+        if download_def_missing_files(query_audio_background_replacement_download_def()):
+            return None
+        stem = self._song_stem(ctx, song)
+        if stem is None or ctx.cancelled():
+            return None
+        with TemporaryDirectory(dir=cache.parent) as folder:
+            staged = Path(folder) / cache.name
+            shutil.copyfile(stem, staged)
+            staged.replace(cache)
+        return cache
 
     def check_song(self, ctx, production: str, lyrics: str | None = None) -> dict[str, Any]:
         """Listen to the production's song and compare it with the lyrics of the brief: which lines it really sings, and when. Run it on every new song, before shooting on it: a
@@ -1227,12 +1512,16 @@ class ShowrunnerToolbox:
         own = self._own(ctx) is not None
         if own and doc["director"].get("new_version") is False:
             raise ValueError("The user asked for no new version in this task: do not assemble. Stop here and say how the new takes came out; the user assembles the edit when they are ready.")
-        asked = own and doc["director"].get("task") == "assemble"
+        director = doc["director"]
+        asked = own and director.get("state") in ("queued", "running", "pausing") and director.get("task") == "assemble"
         waiting = model.awaiting_approval(doc) if doc["brief"]["review_before_edit"] and not asked else []
         if waiting:
             raise ValueError(f"The user reviews every take before the edit (the brief's review_before_edit): do not assemble on your own. Stop here and ask the user to "
                              f"review the takes of shots {', '.join(waiting)} (approve each one, or mark it for a redo with a note). Assembling works once every take "
                              "in the edit is approved; the user can also assemble the edit themselves.")
+        if not asked and (pending := model.awaiting_take_inspection(doc)):
+            raise ValueError("These chosen video takes need a passing inspection or the user's approval before automatic assembly: "
+                             + ", ".join(pending) + ". Review them on the Board.")
         result = self.showrunner.assemble(production, by="deepy")
         doc, path = target.snapshot(), target.resolve(result["path"])
         cut = model.sequence(doc)
@@ -1242,7 +1531,7 @@ class ShowrunnerToolbox:
             cues = media.subtitle_cues(path)
             subtitles.update(count=len(cues), cues=[f"{start:.2f}-{end:.2f} {text}" for start, end, text in cues[:40]], **({"cues_listed": 40} if len(cues) > 40 else {}))
         delivered = assemble.delivery(path)
-        warnings = self._music_warnings(target, doc, result.get("duration_s")) + model.cut_lines(doc) + model.singing_without_song(doc) + model.song_drift(doc) + model.song_words(doc) + model.missing_ends(doc) + self._length_warning(doc)
+        warnings = self._music_warnings(target, doc, result.get("duration_s")) + model.cut_lines(doc) + model.singing_without_song(doc) + model.song_drift(doc) + model.song_words(doc) + model.missing_ends(doc) + self._length_warning(doc) + model.stale_shots(doc)
         cues = media.subtitle_cues(path)
         if cues and result.get("duration_s") and cues[-1][1] > result["duration_s"] - 0.7:
             warnings.append(f'The last words end at {cues[-1][1]:.2f} s and the video at {result["duration_s"]:.2f} s: it stops on them. Hold the end for a moment (a longer last shot, or a card after them).')

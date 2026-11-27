@@ -22,7 +22,7 @@ import zlib
 import re
 from .hdr import hdr10_x265_params, hdr10_zscale_filter, iter_hdr_gbrpf32_frames, iter_video_chunks
 
-from .video_decode import picture_duration, probe_video_stream_metadata, resolve_media_binary
+from .video_decode import picture_duration, probe_video_stream_metadata, resolve_hdr_ffmpeg, resolve_media_binary
 from .video_codecs import SUPPORTED_VIDEO_CONTAINERS, get_imageio_codec_params, get_video_encode_args, validate_video_output_settings
 from .virtual_media import get_virtual_media_entry, parse_virtual_media_path, strip_virtual_media_suffix
 
@@ -371,8 +371,8 @@ def _validate_video_save_settings(codec_type, container, tensor):
 
 
 def _video_frame_tensor_to_uint8(frame, normalize=True, value_range=(-1, 1)):
-    if frame.dtype == torch.uint8:
-        return frame.detach().cpu().contiguous().numpy()
+    if frame.dtype == torch.uint8:  # NumPy copies on this thread alone: PyTorch's CPU copy wakes its pool of threads, which spin while a generation runs beside a background save
+        return np.ascontiguousarray(frame.detach().cpu().numpy())
     frame = frame.detach().to(dtype=torch.float32, copy=True)
     if normalize:
         value_min, value_max = min(value_range), max(value_range)
@@ -841,8 +841,10 @@ def save_video(tensor,
                 nrow=8,
                 normalize=True,
                 value_range=(-1, 1),
-                retry=5):
-    """Save tensor as video with configurable codec and container options."""
+                retry=5,
+                hardware=None):
+    """Save tensor as video with configurable codec and container options. hardware: encode on NVENC when available (None: the Hardware Video
+    Encoding config); the windows of one video are encoded alike so that they join by copy."""
         
     if torch.is_tensor(tensor) and len(tensor.shape) == 4:
         tensor = tensor.unsqueeze(0)
@@ -855,7 +857,7 @@ def save_video(tensor,
         cache_file = osp.splitext(cache_file)[0] + suffix
     
     # Configure codec parameters
-    codec_params = _get_codec_params(codec_type, container)
+    codec_params = _get_codec_params(codec_type, container, hardware)
     if float(fps) != int(fps):  # the writer rounds a rate to 2 decimals: 23.98 for 23.976 drifts from the sound. A later -r replaces it
         codec_params = {**codec_params, "input_params": ["-r", f"{fps:.9f}"]}
     
@@ -921,9 +923,7 @@ def save_hdr_video(
     output_file = osp.join('/tmp', rand_name(suffix=suffix)) if save_file is None else save_file
     if not output_file.endswith(suffix):
         output_file = osp.splitext(output_file)[0] + suffix
-    ffmpeg_path = resolve_media_binary("ffmpeg")
-    if ffmpeg_path is None:
-        raise RuntimeError("ffmpeg binary not found")
+    ffmpeg_path = resolve_hdr_ffmpeg()
 
     width = height = None
     for chunk in iter_video_chunks(tensor):
@@ -975,9 +975,9 @@ def save_hdr_video(
     raise error or RuntimeError(f"Failed to save HDR video: {save_file}")
 
 
-def _get_codec_params(codec_type, container):
+def _get_codec_params(codec_type, container, hardware=None):
     """Get codec parameters based on codec type and container."""
-    return get_imageio_codec_params(codec_type, container)
+    return get_imageio_codec_params(codec_type, container, hardware)
 
 
 

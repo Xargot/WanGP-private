@@ -1264,6 +1264,30 @@ class RemoteLLMAdapterTests(unittest.TestCase):
         self.assertIn("third", history)  # what the other engine did, and nothing it already holds
         self.assertNotIn("second", history)
 
+    def test_opencode_lmstudio_restores_bounded_history_and_keeps_the_full_record(self):
+        session = AssistantSessionState()
+        messages = [
+            {"role": "assistant", "content": "Earlier note " + "旧<" * 180_000},
+            {"role": "tool", "tool_call_id": "saved-render", "content": "Render already completed."},
+        ]
+        session.messages.extend(messages)
+        user_id, _event = assistant_chat.add_user_message(session, "Review the existing take.")
+        begin_assistant_turn(session, user_id, "Review the existing take.")
+        backend = SimpleNamespace(profile={"provider": "lmstudio"}, run_turn=Mock(return_value=""))
+        toolbox = _FakeToolbox()
+        toolbox.file_access_policy = SimpleNamespace(virtualize_path=lambda path: f"@workspace/{path.name}")
+        with tempfile.TemporaryDirectory() as directory, patch(
+            "shared.remote_llm.deepy_runner.create_backend", return_value=backend
+        ), patch("shared.remote_llm.deepy_runner.session_store.session_workspace", return_value=Path(directory)):
+            run_remote_deepy_turn({"llm_engines": {"deepy": "opencode"}}, session, "Review the existing take.", "system", toolbox, lambda *_: None)
+            prompt = backend.run_turn.call_args.args[0]
+            history = prompt.split("<wangp_conversation_history>")[1].split("</wangp_conversation_history>")[0].strip()
+            self.assertLessEqual(len(history.encode("utf-8")), 32_000)
+            self.assertIn("Render already completed.", history)
+            self.assertTrue(prompt.endswith("Review the existing take."))
+            self.assertIn("@workspace/conversation_history.json", prompt)
+            self.assertEqual(json.loads((Path(directory) / "conversation_history.json").read_text(encoding="utf-8")), messages)
+
     def test_restored_history_keeps_the_latest_messages_whole(self):
         results = [{"role": "tool", "tool_call_id": str(number), "content": f"result {number} " + "x" * 100_000} for number in range(10)]
         messages = [{"role": "user", "content": "first words"}, *results, {"role": "assistant", "content": "latest words"}]

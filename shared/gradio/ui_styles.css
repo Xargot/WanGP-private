@@ -170,6 +170,46 @@ gradio-app {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
 }
+/* Center short strips without putting overflowing thumbnails out of reach. */
+#gallery .gallery-container > .preview > .thumbnails {
+    justify-content: safe center;
+    overflow-x: auto;
+    scrollbar-width: thin;
+}
+#gallery .gallery-container > .preview > .thumbnails::-webkit-scrollbar {
+    display: block;
+}
+#gallery .preview:has(> .wangp-gallery-navigation:not([hidden])) {
+    --wangp-gallery-nav-height: 34px;
+    box-sizing: border-box;
+    padding-bottom: var(--wangp-gallery-nav-height);
+}
+#gallery .preview:has(> .wangp-gallery-navigation:not([hidden])) > .thumbnails {
+    bottom: var(--wangp-gallery-nav-height);
+}
+.wangp-gallery-navigation:not([hidden]) {
+    position: absolute;
+    inset: auto 0 0;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    height: var(--wangp-gallery-nav-height);
+    padding-inline: 6px;
+}
+.wangp-gallery-navigation button {
+    width: 44px;
+    height: 28px;
+    border: 1px solid var(--border-color-primary);
+    border-radius: 5px;
+    background: var(--background-fill-secondary);
+    color: var(--body-text-color);
+    font-size: 18px;
+    cursor: pointer;
+}
+.wangp-gallery-navigation button:disabled {
+    opacity: .4;
+    cursor: default;
+}
 /* Keep a closing grid's transition from painting behind a restored preview. */
 .gallery-container:has(> .preview) > .grid-wrap > .grid-container {
     visibility: hidden;

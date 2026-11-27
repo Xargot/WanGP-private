@@ -6,7 +6,9 @@ reference images. The catalog is each Deepy category's template list as Deepy's 
 from __future__ import annotations
 
 import math
+import os
 import re
+from dataclasses import dataclass
 from typing import Any
 
 from . import production as model
@@ -47,13 +49,45 @@ TASKS = {role["id"]: role["task"] for role in ROLES}
 REMAKE_ROLES = ("people_edits", "scene_edits", "frame_painter")  # used by remakes alone
 
 
-def planned_length(doc: dict[str, Any], shot: dict[str, Any], entry: dict[str, Any] | None) -> dict[str, str]:
+def planned_length(doc: dict[str, Any], shot: dict[str, Any], entry: dict[str, Any] | None, *, for_render: bool = False) -> dict[str, str]:
     """The length a video shot asks of its generation, unless its settings name one: what the edit uses of its take. Without it, the take lasts
     as long as the template's example and the edit throws the rest away (10 s rendered for a 3.4 s shot)."""
     length = model.take_length(doc, shot)
     if entry is None or entry["task"] not in VIDEO_TASKS or length <= 0 or {"video_length", "duration_seconds"} & set(shot["generation"].get("settings") or {}):
         return {}
-    return {"video_length": f"{math.ceil(length * 1000) / 1000:g}s"}
+    settings = {"video_length": f"{math.ceil(length * 1000) / 1000:g}s"}
+    if for_render:
+        check_song_render_length(doc, shot, entry, settings)
+    return settings
+
+
+def check_song_render_length(doc, shot, entry, settings, *, shared_frames=0):
+    if not doc["brief"].get("song") or not shot.get("audio_slice") or not entry or entry["task"] not in VIDEO_TASKS:
+        return
+    from shared.api import _SECONDS_FRAME_COUNT_RE
+
+    start, end = shot["audio_slice"]
+    cue_length = end - start
+    fps = (entry.get("take_frames") or (0, 0, 0))[2]
+    try:
+        forced = float(settings.get("force_fps"))
+        if math.isfinite(forced) and forced > 0:
+            fps = forced
+    except (TypeError, ValueError):
+        pass
+    lengths = []
+    value = settings.get("video_length")
+    if isinstance(value, str) and (match := _SECONDS_FRAME_COUNT_RE.fullmatch(value)):
+        lengths.append(float(match[1]))
+    elif value is not None and fps:
+        lengths.append(float(value) / fps)
+    if settings.get("duration_seconds") is not None:
+        lengths.append(float(settings["duration_seconds"]))
+    length = max(lengths, default=0) - (shared_frames / fps if fps else 0)
+    # Allow a transition tail and frame alignment while rejecting a whole-song duration.
+    if length > cue_length + 2:
+        raise ValueError(f"{shot['id']}: {length:g} s planned render exceeds its {cue_length:g} s song cue. "
+                         "Correct the shot duration, trim, or generation length before rendering.")
 
 
 def entry_name(entry: dict[str, Any]) -> str:
@@ -105,9 +139,16 @@ def choices(doc: dict[str, Any], catalog: list[dict[str, Any]], rules: dict[str,
     auto, picks, rules = automatic(catalog), chosen(doc, catalog), rules or {}
     return [{**role, "label": role.get("label") or next(entry["category"] for entry in catalog if _fits(role["id"], entry)), "auto": auto.get(role["id"]), "value": picks.get(role["id"]),
              "choices": [{"value": entry_name(entry), "label": entry.get("label") or entry["name"], "refs": entry.get("refs", False), "audio": entry.get("audio", False), "speaks": speaks_its_lines(entry),
-                          "rules": rules.get(entry_name(entry), "")}
+                          "rules": rules.get(entry_name(entry), ""), "frames": entry.get("frames", ""), **_window_seconds(entry)}
                          for entry in catalog if _fits(role["id"], entry)]}
             for role in ROLES if any(_fits(role["id"], entry) for entry in catalog)]
+
+
+def _window_seconds(entry: dict[str, Any]) -> dict[str, float]:
+    """The longest window of a template's model and the overlap a continuation shares, in seconds: the page offers to split a shot whose end picture lies past it."""
+    largest = entry.get("window_max") or entry.get("longest_frames")
+    fps = (entry.get("take_frames") or [0, 1, 0])[2]
+    return {"window_s": round(largest / fps, 3), "overlap_s": round((entry.get("overlap") or 0) / fps, 3)} if largest and fps and "E" in entry.get("frames", "") else {}
 
 
 def pick(picks: dict[str, str], catalog: list[dict[str, Any]], role: str, template: str | None) -> dict[str, str]:
@@ -139,9 +180,16 @@ def speaks_its_lines(entry: dict[str, Any] | None) -> bool:
     return bool(entry and entry.get("spoken_line") and not entry["audio"])
 
 
+def own_audio(shot: dict[str, Any]) -> bool:
+    """The shot follows audio of the user's: its own audio_guide (Use my audio), or their recording of a line said by someone it shows."""
+    return bool((shot["generation"].get("settings") or {}).get("audio_guide") and not shot.get("audio_slice")
+                or any(line.get("own") and line.get("audio") and line.get("speaker") in (shot.get("cast") or []) for line in shot.get("dialogue") or []))
+
+
 def model_speaks(doc: dict[str, Any], shot: dict[str, Any], entry: dict[str, Any] | None) -> bool:
-    """The user's Voices choice holds for this shot: its own model says its lines, and nothing is recorded. A cut on the song has lyrics, and a shot given its own audio follows it."""
-    return bool(doc["brief"].get("voices_from_model")) and speaks_its_lines(entry) and not cut_on_the_song(doc) and not shot.get("audio_slice") and not (shot["generation"].get("settings") or {}).get("audio_guide")
+    """The user's Voices choice holds for this shot: its own model says its lines, and nothing is recorded. A cut on the song has lyrics, and a shot given audio of its own
+    (an audio_guide, or the user's recording of a line) follows it."""
+    return bool(doc["brief"].get("voices_from_model")) and speaks_its_lines(entry) and not cut_on_the_song(doc) and not shot.get("audio_slice") and not own_audio(shot)
 
 
 def voicing_template(doc: dict[str, Any], catalog: list[dict[str, Any]], shown: bool) -> str | None:
@@ -247,7 +295,7 @@ def whole_take(doc: dict[str, Any], catalog: list[dict[str, Any]], shot: dict[st
     would lose the end of its action. A speaking shot ends after its line (the model fills what follows with invented words), the song decides the cuts of a music video
     (its bars and lines are often shorter, and a lip-synced shot only loses the silence after its slice), and what the user set stays."""
     entry = resolve(catalog, shot["generation"].get("template"))
-    if entry is None or entry["task"] not in VIDEO_TASKS or shot.get("locked") or shot.get("updated_by") == "user" or cut_on_the_song(doc) or shot.get("audio_slice"):
+    if entry is None or entry["task"] not in VIDEO_TASKS or shot.get("locked") or shot.get("updated_by") == "user" or cut_on_the_song(doc) or shot.get("audio_slice") or own_audio(shot):
         return 0.0
     speaks = entry["audio"] or entry["soundtrack"] and any(line.get("speaker") in (shot.get("cast") or []) for line in shot.get("dialogue") or [])
     if speaks and shot.get("dialogue") and not shot.get("audio_slice") and not model_speaks(doc, shot, entry):
@@ -269,11 +317,32 @@ def soundtrack_choice(model_def: dict[str, Any]) -> str:
 
 def soundtrack_letters(shot: dict[str, Any], entry: dict[str, Any] | None, settings: dict[str, Any]) -> str:
     """The audio choice a shot's settings take from its model, "" to keep theirs: the one that keeps the driving audio as the soundtrack,
-    always on a shot driven by the song (whatever a template or the director chose, its lips must follow the song the cut plays), and on a
-    reference template given audio with no audio choice."""
+    always on a shot driven by the song or by audio of the user's (whatever a template or the director chose, its lips must follow the sound the
+    cut plays: a template's audio references would take it for a voice to imitate), and on a reference template given audio with no audio choice."""
     if entry is None or not entry["soundtrack"] or not settings.get("audio_guide"):
         return ""
-    return entry["soundtrack"] if shot.get("audio_slice") or not entry["audio"] and not settings.get("audio_prompt_type") else ""
+    return entry["soundtrack"] if shot.get("audio_slice") or own_audio(shot) or not entry["audio"] and not settings.get("audio_prompt_type") else ""
+
+
+_VOCAL_PERFORMANCE = re.compile(r"\b(?:sings|singing|raps|rapping|lip[- ]syn[ck](?:s|ing)?)\b", re.I)
+_NO_VOCAL_PERFORMANCE = re.compile(
+    r"\b(?:no|without)\s+(?:singing|rapping|lip[- ]sync(?:ing)?)\b"
+    r"|\b(?:does not|doesn't)\s+(?:sing|rap)\b|\b(?:mouth|lips) (?:stays?|remains?) closed\b", re.I)
+_RETAKE_LIP_CUE = "Keep the on-camera vocal performance, with mouth movements synchronized to the supplied song."
+
+
+def with_song_retake_prompt(doc: dict[str, Any], shot: dict[str, Any], prompt: str) -> str:
+    """Keep an established vocal performance when a visual redo rewrites the prompt."""
+    if not prompt or not model.on_the_song(doc) or not model.has_lips(doc, shot) or _RETAKE_LIP_CUE in prompt:
+        return prompt
+    if _NO_VOCAL_PERFORMANCE.search(prompt) or _NO_VOCAL_PERFORMANCE.search(str(shot.get("intent") or "")):
+        return prompt
+    prior = next((settings for take in shot.get("takes") or []
+                  if (settings := take.get("settings") or {}).get("audio_guide")), {})
+    original = str(prior.get("prompt") or "")
+    if _VOCAL_PERFORMANCE.search(original) and not _NO_VOCAL_PERFORMANCE.search(original):
+        return f"{prompt.rstrip()}\n{_RETAKE_LIP_CUE}"
+    return prompt
 
 
 def shot_entry(doc: dict[str, Any], shot: dict[str, Any], catalog: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -363,6 +432,199 @@ def places_missing(doc: dict[str, Any], catalog: list[dict[str, Any]]) -> list[s
     return [f"Shots {', '.join(without)} list no place in their cast, so they invent their own set: list the place they happen in." + (" A template that takes no reference images cannot hold it." if without else "")] if without else []
 
 
+@dataclass(frozen=True)
+class CastPhoto:
+    member: dict[str, Any]
+    path: str
+    purpose: str = ""
+    same_as: int | None = None
+
+
+_PROFILE = re.compile(r"\b(?:(left|right)[ -](?:side[ -])?profile|profile (?:from|on) (?:the |his |her |their )?(left|right))\b", re.I)
+_REAR = re.compile(r"\b(?:rear view|back view|back of (?:the |his |her |their )?head|(?:shot|view|camera) from behind)\b", re.I)
+_WIDE = re.compile(r"\b(?:wide(?: shot| framing)?|full[ -]body|long shot)\b", re.I)
+_MEDIUM = re.compile(r"\bmedium(?: shot| framing)\b", re.I)
+_CLOSE = re.compile(r"\b(?:close[ -]?up|headshot|tight (?:shot|framing)|face detail)\b", re.I)
+_NONFACE_CLOSE = re.compile(r"^\s+(?:on|of)\s+[^,.;:]{0,50}\b(?:hands?|fingers?|feet|shoes?|sleeves?|props?|objects?|phones?|cash|money)\b", re.I)
+
+
+def _photo_purpose(shot: dict[str, Any]) -> tuple[str | None, bool]:
+    prompt = model.shot_prompt(shot)
+    # In a structured prompt, look at the actual shot description before considering its reference definitions.
+    description = re.split(r"\bdetailed_description\s*:", prompt, maxsplit=1, flags=re.I)
+    prompt = re.split(r"\boverall_soundscape\s*:", description[-1], maxsplit=1, flags=re.I)[0]
+    if len(description) == 1 and re.match(r"\s*subject_definitions\s*:", prompt, re.I):
+        prompt = ""  # a reference description alone does not tell us where the camera is
+    for text in (shot.get("camera"), shot.get("intent"), shot.get("title"), prompt):
+        if not text:
+            continue
+        if match := _PROFILE.search(text):
+            return f"{match[1] or match[2]}_profile".lower(), False
+        if _REAR.search(text):
+            return "back_head", bool(_WIDE.search(text) or _MEDIUM.search(text))
+        if close := _CLOSE.search(text):
+            return ("full_body", False) if _NONFACE_CLOSE.search(text[close.end():]) else ("front_face", True)
+        if _WIDE.search(text) or _MEDIUM.search(text):
+            return "full_body", False
+    return None, False
+
+
+def _can_pair_photos(entry: dict[str, Any], shot: dict[str, Any], settings: dict[str, Any], mode: str) -> bool:
+    """Extra numbered photos require a stable picture order and an image-only reference budget."""
+    if not entry.get("reference_picture_tag") or mode != "I" or any(
+        shot.get(key) for key in ("start_from", "end_on", "continues")
+    ) or any(settings.get(key) for key in ("image_start", "image_end", "video_source", "video_guide", "video_guide2", "video_guide3", "frames_positions")):
+        return False
+    from shared.api import apply_video_length_duration
+    from shared.utils.frame_scheduler import fit_video_length, floor_frame_count, has_slash_commands
+    from shared.utils.prompt_parser import normalize_multi_prompts_mode, split_prompt_units
+
+    prompt_mode = normalize_multi_prompts_mode(settings.get("multi_prompts_gen_type", entry.get("reference_prompt_mode")), "FG")
+    units = split_prompt_units(str(settings.get("prompt") or ""), prompt_mode)
+    if len(units) > 1 or has_slash_commands(units):
+        return False
+
+    try:
+        minimum, step, fps = entry["take_frames"]
+        offset = entry.get("reference_frame_offset", 1)
+        window = int(settings.get("sliding_window_size") or entry["longest_frames"])
+        window = min(window, int(entry.get("window_max") or window))
+        if settings.get("duration_seconds") is not None:
+            settings = {**settings, "video_length": f"{settings['duration_seconds']}s"}
+        apply_video_length_duration(settings, {"fps": fps, "frames_minimum": minimum, "frames_steps": step, "frames_offset": offset})
+        length = fit_video_length(int(settings["video_length"]), minimum, step, offset)
+        return length <= floor_frame_count(window, minimum, step, offset)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
+def cast_reference_plan(doc: dict[str, Any], shot: dict[str, Any], entry: dict[str, Any] | None) -> list[CastPhoto]:
+    """The auto-filled reference list, in submission order. An explicit list takes precedence."""
+    settings = (shot["generation"].get("settings") or {})
+    if not entry or not entry["refs"] or entry["task"] in EDIT_TASKS or settings.get("image_refs"):
+        return []
+    shown = model.pictured_cast(doc, shot)
+    legacy = [CastPhoto(member, path) for member, path in shown]
+    mode = str(settings.get("video_prompt_type", entry.get("reference_video_mode")) or "")
+    if (entry["task"] not in VIDEO_TASKS or shot.get("source_range") or doc["brief"].get("kind") == "remake"
+            or "F" in mode or "K" in mode or settings.get("model_type") not in (None, entry.get("model_type"))
+            or not any(member.get("photo_roles") for member, _ in shown)):
+        return legacy
+
+    want, add_body = _photo_purpose(shot)
+    primary, extras = [], []
+    for member, default in shown:
+        if look := model.look_for(member, shot):
+            primary.append(CastPhoto(member, default, look.get("name") or "Assigned look"))
+            continue
+        labels = member.get("photo_roles") or {}
+        by_role = {}
+        for path in member.get("images") or []:
+            if role := labels.get(path):
+                by_role.setdefault(role, path)
+        path = by_role.get(want, default)
+        primary.append(CastPhoto(member, path, model.CAST_PHOTO_ROLES.get(labels.get(path), "")))
+        if add_body and path == by_role.get(want) and (body := by_role.get("full_body")) and body != path:
+            extras.append(CastPhoto(member, body, model.CAST_PHOTO_ROLES["full_body"], len(primary)))
+    limit = entry.get("reference_image_limit")
+    if not extras or not limit or len(primary) >= limit or not _can_pair_photos(
+        entry, shot, {**settings, **planned_length(doc, shot, entry)}, mode
+    ):
+        return primary
+    seen = {photo.path for photo in primary}
+    for photo in extras:
+        if len(primary) >= limit:
+            break
+        if photo.path not in seen:
+            primary.append(photo)
+            seen.add(photo.path)
+    return primary
+
+
+def pinned_cast_photos(doc, shot, entry, settings):
+    pins = shot.get("cast_photo_pins")
+    if not pins:
+        return []
+    mode = settings.get("video_prompt_type", (entry or {}).get("reference_video_mode"))
+    if (not entry or not entry["refs"] or entry["task"] not in VIDEO_TASKS or shot.get("source_range")
+            or settings.get("model_type") not in (None, entry.get("model_type"))
+            or not _can_pair_photos(entry, shot, settings, mode)):
+        raise ValueError("Pinned cast photos need a compatible numbered image-reference model and one render window.")
+    members = {member["id"]: member for member in doc["cast"] if member["id"] in shot["cast"]}
+    if not isinstance(pins, dict) or not set(pins) <= members.keys():
+        raise ValueError("A pinned cast member is no longer in this shot. Update its pinned photos.")
+    photos = []
+    for member_id, member in members.items():
+        if member_id not in pins:
+            continue
+        paths = pins[member_id]
+        if not isinstance(paths, list) or not paths or any(path not in member.get("images", []) for path in paths):
+            raise ValueError(f"Update the pinned photos for {member['name']}: a selected photo is no longer on their cast card.")
+        photos.extend(CastPhoto(member, path) for path in member["images"] if path in paths)
+    if len({photo.path for photo in photos}) != len(photos):
+        raise ValueError("Each pinned photo must have one cast assignment.")
+    limit = entry.get("reference_image_limit")
+    if not limit or len(photos) > limit:
+        raise ValueError(f"This model cannot use all {len(photos)} pinned photos. Choose fewer or change models.")
+    return photos
+
+
+def with_cast_photo_bindings(prompt: str, photos: list[CastPhoto], entry: dict[str, Any], *, pinned=False) -> str:
+    """Keep existing picture numbers and identify an appended picture as the same person."""
+    tag = entry.get("reference_picture_tag")
+    if not tag or not prompt:
+        return prompt
+    if pinned:
+        # Old picture numbers referred to another list. Keep the shot prose and establish fresh identities.
+        prompt = re.sub(re.escape(tag.format(index=0)).replace("0", r"\d+"), "the assigned reference", prompt, flags=re.I)
+    bindings = [
+        f"{tag.format(index=photo.same_as)} and {tag.format(index=index)} show the same person, "
+        f"{photo.member.get('name') or photo.member['id']}. {tag.format(index=index)} shows their outfit and build."
+        for index, photo in enumerate(photos, start=1) if photo.same_as is not None
+    ]
+    if pinned:
+        bindings = [f"{tag.format(index=index)} shows {photo.member.get('name') or photo.member['id']}."
+                    for index, photo in enumerate(photos, start=1)]
+    if not bindings:
+        return prompt
+    description = " ".join(bindings)
+    if re.match(r"\s*subject_definitions\s*:", prompt, re.I) and (summary := re.search(r"\bsummary\s*:", prompt, re.I)):
+        before = prompt[:summary.start()]
+        prefix = before.rstrip()
+        # Preserve prompt boundaries: a blank line can start another generation window.
+        return f"{prefix} {description}{before[len(prefix):] or ' '}{prompt[summary.start():]}"
+    return f"{prompt.rstrip()} {description}"
+
+
+def reference_warnings(doc: dict[str, Any], catalog: list[dict[str, Any]], shot_ids: list[str] | None = None) -> list[str]:
+    """Find saved lists that override automatic cast pictures and leave one out."""
+    missing = {}
+    normalize = lambda path: os.path.normcase(os.path.normpath(path))
+    for shot in doc["shots"]:
+        if shot.get("locked") or not shot.get("included", True) or shot.get("source_range") or (shot_ids is not None and shot["id"] not in shot_ids):
+            continue
+        generation = shot["generation"]
+        explicit = (generation.get("settings") or {}).get("image_refs")
+        if not explicit:
+            continue
+        entry = resolve(catalog, generation.get("template"))
+        if not entry or not entry["refs"] or entry["task"] in EDIT_TASKS:
+            continue
+        refs = {normalize(path) for path in (explicit if isinstance(explicit, list) else [explicit]) if isinstance(path, str)}
+        absent = []
+        for member, picture in model.pictured_cast(doc, shot):
+            alternatives = () if model.look_for(member, shot) else member.get("images") or ()
+            if not refs.intersection(normalize(path) for path in (picture, *alternatives)):
+                absent.append(member["name"])
+        if absent:
+            missing.setdefault(tuple(absent), []).append(shot["id"])
+    return [
+        f"{', '.join(ids)}: saved image_refs omit the planned pictures for {', '.join(names)}. "
+        "Update the saved references or clear image_refs to use the cast's pictures for each shot."
+        for names, ids in missing.items()
+    ]
+
+
 def lint(doc: dict[str, Any], catalog: list[dict[str, Any]], shot_ids: list[str] | None = None) -> list[str]:
     """Warnings for shots showing a cast member with pictures whose template takes no reference images, and for shots on another
     template than the one the user picked for their kind."""
@@ -383,6 +645,9 @@ def lint(doc: dict[str, Any], catalog: list[dict[str, Any]], shot_ids: list[str]
             suggestion = lip_synced_with_cast(picks, catalog) if entry["audio"] else picks.get("image_edits") if entry["task"] == "gen_image" else picks.get("cast_shots")
             warnings.append(f"{shot['id']} shows {', '.join(sorted(shown))} but its template {entry_name(entry)} takes no reference images"
                             + (f": use {suggestion} with their pictures as references." if suggestion else "."))
+        elif own_audio(shot) and not (entry["audio"] or entry["soundtrack"]):  # the user's audio would be left out
+            able = lip_synced_with_cast(picks, catalog) if shown else picks.get("cast_shots_lip_synced")
+            warnings.append(f"{shot['id']} follows the user's own audio, but its template {entry_name(entry)} follows no audio" + (f": use {able}." if able else "."))
         elif driven and not settings.get("audio_guide") and not shot.get("audio_slice") and not lines:  # render speaks and joins a shot's lines itself
             warnings.append(f"{shot['id']} is driven by audio but has none: " + ("give its audio_slice and the song as audio_guide." if doc["brief"].get("song")
                             else "write its dialogue (render speaks it) or give an audio_guide."))
@@ -403,7 +668,7 @@ def lint(doc: dict[str, Any], catalog: list[dict[str, Any]], shot_ids: list[str]
         if lines and "<d>" in str(settings.get("prompt") or "") and not model_speaks(doc, shot, entry):  # the model would speak in a voice of its own, not the speaker's sample
             warnings.append(f"{shot['id']} writes its spoken words in the prompt (<d>): the model voices them itself, in a voice of its own. "
                             "Speak the lines with `speak` and leave their words out of the prompt: render drives the lips with the recordings.")
-    return warnings
+    return warnings + reference_warnings(doc, catalog, shot_ids)
 
 
 def script_warnings(doc: dict[str, Any]) -> list[str]:
@@ -422,6 +687,8 @@ def template_for(doc: dict[str, Any], shot: dict[str, Any], catalog: list[dict[s
     shown = set(cast_with_pictures(doc)) & set(shot.get("cast") or [])
     if doc["brief"]["kind"] == "story":
         return picks.get("image_edits" if shown else "images")
+    if own_audio(shot):  # the user's audio: a template that follows it
+        return (lip_synced_with_cast(picks, catalog) if shown else None) or picks.get("cast_shots_lip_synced")
     if doc["brief"].get("voices_from_model") and shot.get("dialogue") and not shot.get("audio_slice") and not cut_on_the_song(doc) and (template := voicing_template(doc, catalog, bool(shown))):
         return template
     if shot.get("audio_slice") or shot.get("dialogue") and not model.on_the_song(doc):

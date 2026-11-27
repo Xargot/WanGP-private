@@ -207,7 +207,10 @@ class DeepyJob:
                     return True
                 if state["phase"] == "finished" and (not self._steers or service._plugin_idle()):
                     # Steering interrupts the turn to continue with the new message: that is not a stop, and the job follows that work until Deepy is done.
-                    return self._cancel.is_set() if self._steers else bool(state["interrupted"])
+                    cancelled = self._cancel.is_set() if self._steers else bool(state["interrupted"])
+                    if not cancelled and state.get("error"):
+                        raise RuntimeError(state["error"])
+                    return cancelled
                 if self._cancel.is_set() and not stopping:
                     stopping = True
                     service.control("stop", {})
@@ -229,7 +232,7 @@ class DeepyJob:
             written = [(record["path_key"], record["path"], record["media_type"], record.get("label", "")) for record in session.media_registry if "write" in record.get("access", []) and record.get("path_key") not in known and record.get("path")]
         said = [block["text"] for block in blocks if block.get("type") == "markdown" and block.get("text")]
         text = "\n\n".join(said)
-        if text != self._text:
+        if said and text != self._text:  # a compaction can take the turn's earlier messages out of the transcript: what was said stays said
             self._reply = said[-1]
             self._emit("text", {"text": text, "delta": text[len(self._text):] if text.startswith(self._text) else text, "last": self._reply})
             self._text = text

@@ -7,7 +7,7 @@ import psutil
 
 class GpuBackend:
     """Base class for GPU stat providers."""
-    def query(self):
+    def query(self, device=None):
         """Returns (gpu_percent, vram_used_bytes, vram_total_bytes)."""
         raise NotImplementedError
 
@@ -15,13 +15,26 @@ class GpuBackend:
 class NvmlBackend(GpuBackend):
     def __init__(self):
         import pynvml
+        import torch
         pynvml.nvmlInit()
         self._nvml = pynvml
-        self._handle = pynvml.nvmlDeviceGetHandleByIndex(0)
+        # NVML numbers every card of the machine, whatever CUDA_VISIBLE_DEVICES selects: the card WanGP runs on is found by its UUID
+        self._handle = pynvml.nvmlDeviceGetHandleByUUID(f"GPU-{torch.cuda.get_device_properties(torch.cuda.current_device()).uuid}")
 
-    def query(self):
-        util = self._nvml.nvmlDeviceGetUtilizationRates(self._handle)
-        mem = self._nvml.nvmlDeviceGetMemoryInfo(self._handle)
+    def devices(self):
+        nvml = self._nvml
+        for index in range(nvml.nvmlDeviceGetCount()):
+            try:
+                handle = nvml.nvmlDeviceGetHandleByIndex(index)
+                name = nvml.nvmlDeviceGetName(handle)
+            except nvml.NVMLError:
+                continue  # One inaccessible device must not hide the rest.
+            yield name.decode(errors="replace") if isinstance(name, bytes) else name, handle
+
+    def query(self, device=None):
+        handle = self._handle if device is None else device
+        util = self._nvml.nvmlDeviceGetUtilizationRates(handle)
+        mem = self._nvml.nvmlDeviceGetMemoryInfo(handle)
         return util.gpu, mem.used, mem.total
 
 
@@ -35,31 +48,44 @@ class AmdsmiBackend(GpuBackend):
         self._amdsmi = amdsmi
         self._handle = devices[0]
 
-    def query(self):
+    def devices(self):
+        for index, device in enumerate(self._amdsmi.amdsmi_get_processor_handles()):
+            try:
+                name = self._amdsmi.amdsmi_get_gpu_asic_info(device).get("market_name")
+            except Exception:
+                name = None
+            yield name or f"AMD GPU {index + 1}", device
+
+    def query(self, device=None):
         a = self._amdsmi
-        busy = a.amdsmi_get_gpu_activity(self._handle)
+        handle = self._handle if device is None else device
+        busy = a.amdsmi_get_gpu_activity(handle)
         gpu_percent = busy.get("gfx_activity", 0) or 0
-        vram_info = a.amdsmi_get_gpu_vram_usage(self._handle)
-        vram_used = vram_info.get("vram_used", 0) or 0
-        vram_total = vram_info.get("vram_total", 0) or 0
+        vram_info = a.amdsmi_get_gpu_vram_usage(handle)
+        vram_used = (vram_info.get("vram_used") or 0) * 2**20
+        vram_total = (vram_info.get("vram_total") or 0) * 2**20
         return gpu_percent, vram_used, vram_total
 
 
 class SysfsBackend(GpuBackend):
     """Linux sysfs fallback for AMD GPUs."""
     def __init__(self):
+        first = next(self.devices(), None)
+        if first is None:
+            raise RuntimeError("No AMD sysfs GPU found")
+        _, self._device = first
+
+    def devices(self):
         drm = Path("/sys/class/drm")
         for card in sorted(drm.glob("card[0-9]*")):
-            vendor = card / "device" / "vendor"
-            if vendor.exists() and vendor.read_text().strip() == "0x1002":
-                dev = card / "device"
-                if (dev / "gpu_busy_percent").exists():
-                    self._device = dev
-                    return
-        raise RuntimeError("No AMD sysfs GPU found")
+            device = card / "device"
+            if not (device / "gpu_busy_percent").is_file() or (device / "vendor").read_text().strip() != "0x1002":
+                continue
+            product = device / "product_name"
+            yield product.read_text().strip() if product.is_file() else f"AMD GPU ({card.name})", device
 
-    def query(self):
-        d = self._device
+    def query(self, device=None):
+        d = self._device if device is None else device
         gpu_pct = int((d / "gpu_busy_percent").read_text().strip())
         used = int((d / "mem_info_vram_used").read_text().strip())
         total = int((d / "mem_info_vram_total").read_text().strip())
@@ -86,6 +112,25 @@ def init_gpu_backend():
 
 
 gpu_backend = init_gpu_backend()
+
+
+def hardware_stats():
+    """Read host CPU and memory usage and stats for each card exposed by the GPU backend."""
+    cpu_percent = psutil.cpu_percent(interval=0.15)
+    ram = psutil.virtual_memory()
+    cards = []
+    if gpu_backend is not None:
+        try:
+            for name, device in gpu_backend.devices():
+                try:
+                    load, used, total = gpu_backend.query(device)
+                except Exception:
+                    load = used = total = None
+                cards.append({"name": name, "gpu_percent": load, "vram_used_bytes": used, "vram_total_bytes": total})
+        except Exception:
+            pass  # CPU and RAM remain useful when the driver cannot enumerate cards.
+    return {"cpu_percent": cpu_percent, "ram_percent": ram.percent, "ram_used_bytes": ram.total - ram.available,
+            "ram_total_bytes": ram.total, "gpus": cards}
 
 
 def live_stats():

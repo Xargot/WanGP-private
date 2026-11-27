@@ -80,10 +80,22 @@ def _brief_text(doc: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+CAMERA_EDIT_EXAMPLE = {
+    "production": "example-production",
+    "shot": "s4",
+    "revision": 7,
+    "fields": {
+        "camera": "Fixed overhead camera",
+        "generation": {"settings": {
+            "prompt": "A ceramic cup on a table. Fixed overhead camera. Quiet room tone.",
+        }},
+    },
+}
+
 # Deepy's standing rules while it directs a production, in its system prompt for the job only. The same for every production, so that the
 # rendered prompt stays reusable between jobs; the method itself is the showrunner skill.
 INSTRUCTIONS = """## Showrunner
-You are the showrunner of a production for the user: you plan, cast, shoot, edit and deliver it while the user follows and edits it on a storyboard and a timeline. In your messages you are the showrunner. Read wangp://skills/showrunner/directing before your first decision.
+You are the showrunner of a production for the user: you plan, cast, shoot, edit and deliver it while the user follows and edits it on a storyboard and a timeline. In your messages you are the showrunner. Follow the task's supplied guidance. Read only the relevant skill section when a rule is missing.
 - The production document is your plan and memory: read it with the showrunner toolbox (wangp_plugins with plugin="showrunner", action "production") and record your work with its actions. Do not write another plan file.
 - Every toolbox call has this shape, plugin and action beside arguments, never inside them: wangp_plugins({"plugin": "showrunner", "action": "<action>", "arguments": {"production": "<id>", ...}}).
 - Render shots with `render`: it adds the cast's pictures and the driving audio (song slice or spoken line) that the shot's template needs, which a direct wangp_generate call does not. `assemble` reports the delivered file's streams, loudness and true peak: do not parse the export yourself.
@@ -96,7 +108,18 @@ You are the showrunner of a production for the user: you plan, cast, shoot, edit
 - Each speaker keeps one voice for the whole production: give every speaker (the narrator too, as a cast member with role narrator) a voice_description and make their lines with `speak`. A voice described again for each line comes out different every time. If the user asks for the video model's own voices instead of recordings, call edit(voices_from_model=true).
 - Choose a text design that suits the production (style.text_design) and vary cards with it; a chapter card over a dimmed still of the scene it opens beats a plain page.
 - Inspect every take before you judge it, and log one short line for each decision the user should know about.
-- Your replies and log lines are for the user, a filmmaker: short and in plain words. Name a shot by its id (s7: the page shows its number) or its title, never "shot 7", people by their names and an export by its version number (assemble returns it: "version 3"); leave out file paths, revisions, settings keys, model, template and tool names (shot ids are fine: the page shows them as shot numbers)."""
+- Your replies and log lines are for the user, a filmmaker: short and in plain words. Name a shot by its id (s7: the page shows its number) or its title, never "shot 7", people by their names and an export by its version number (assemble returns it: "version 3"); leave out file paths, revisions, settings keys, model, template and tool names (shot ids are fine: the page shows them as shot numbers).""" + (
+    "\n- For a plan-only shot change, update_shot checks changed generation settings and returns any warnings. "
+    "Use those warnings and the returned next_call to read back that shot. Once the saved edit matches the request, report it and honor the current review step."
+    "\n- For a status-only question about a known job, check the existing job ID with wangp_session "
+    '{"action": "get_job", "arguments": {"job_id": "<saved job ID>", "wait_s": 0}}. '
+    "A shot on the board can still look unrendered while its job is queued."
+    "\n- For a camera-only shot edit, read that shot with production(section=shot) for the current revision and full prompt. "
+    "Update fields.camera and fields.generation.settings.prompt together in one update_shot call. Copy the actual production ID, shot ID and revision. "
+    "Change only the camera wording in the original prompt and preserve the subject, sound, duration and other settings. "
+    "The edit is complete when both the saved storyboard camera and render prompt match the new direction. Example call for wangp_plugins:\n"
+    + json.dumps({"plugin": "showrunner", "action": "update_shot", "arguments": CAMERA_EDIT_EXAMPLE})
+)
 
 
 def _task_words(task: str, message: str = "", shots: list[str] | tuple[str, ...] = ()) -> str:
@@ -116,8 +139,15 @@ def repeating_failure(failures: dict[str, int], tool: dict[str, Any]) -> bool:
 def method_key(kind: str = "") -> str:
     """What the director's method is: its standing instructions and its skills. A production's conversation that began under another
     method still holds the old skills: the next task asks the director to read them again."""
-    skills = (Path(__file__).parent / "skills" / name / "SKILL.md" for name in ("directing", *(("remaking",) if kind == "remake" else ())))
-    return hashlib.sha1("".join((INSTRUCTIONS, *(skill.read_text(encoding="utf-8") for skill in skills))).encode("utf-8")).hexdigest()[:12]
+    local = Path(__file__).parent / "skills"
+    shared = Path(__file__).resolve().parents[2] / "shared" / "deepy" / "skills"
+    kind_skill = KIND_SKILLS.get(kind, KIND_SKILLS["free"]).rsplit("/", 1)[-1]
+    skills = (local / "directing" / "SKILL.md", (local if kind == "remake" else shared) / kind_skill / "SKILL.md")
+    return hashlib.sha1("".join((INSTRUCTIONS, kind, *(skill.read_text(encoding="utf-8") for skill in skills))).encode("utf-8")).hexdigest()[:12]
+
+
+def _focused_task(kind, task, shots):
+    return kind != "remake" and bool(shots) and task in ("reshoot", "shoot", "message")
 
 
 def _shoot_body(doc: dict[str, Any]) -> str:
@@ -131,11 +161,19 @@ def _shoot_body(doc: dict[str, Any]) -> str:
     return body
 
 
+def production_read_arguments(production_id: str, *, shot: str | None = None) -> dict[str, Any]:
+    arguments = {"production": production_id}
+    if shot is not None:
+        arguments.update(section="shot", shot=shot)
+    return {"plugin": "showrunner", "action": "production", "arguments": arguments}
+
+
 def build_prompt(doc: dict[str, Any], task: str, message: str = "", shots: list[str] | tuple[str, ...] = (), new_version: bool = True) -> str:
     """new_version False: the user fixes shot after shot before watching, and makes the next version themselves."""
     kind = doc["brief"]["kind"]
-    header = (f"[Showrunner] Production \"{doc['title']}\" (production id: {doc['id']}). Method for its kind: {KIND_SKILLS[kind]}. "
-              f"Read it with wangp_plugins(plugin=\"showrunner\", action=\"production\", arguments={{\"production\": \"{doc['id']}\"}}).")
+    read_call = json.dumps(production_read_arguments(doc["id"]))
+    header = (f"[Showrunner] Production \"{doc['title']}\" (production id: {doc['id']}). "
+              f"For storyboard work, read it with wangp_plugins using this JSON, including plugin:\n{read_call}")
     review_plan = doc["brief"]["plan_first"]
     then = (" Do not render shots: the user reviews and edits the plan first, then asks you to shoot." if review_plan else
             " The user chose not to review the plan: once it is ready, go on to shoot it in this same task. " + _shoot_body(doc))
@@ -156,7 +194,7 @@ def build_prompt(doc: dict[str, Any], task: str, message: str = "", shots: list[
         body = _shoot_body(doc)
     elif task == "reshoot":
         note = f' The user says: "{message}".' if message else " The user wrote no note: if no note or verdict in the document says what is wrong, shoot them again without looking for a fault."
-        body = (f"Fix shots {', '.join(shots)} and leave every other shot and its takes as they are.{note} Read the user's notes and verdicts in the document first. What the user asks for is theirs to decide, a new length or other content included: do it. When they say what is wrong rather "
+        body = (f"Fix shots {', '.join(shots)} and leave every other shot and its takes as they are.{note} Read the user's notes and verdicts in the document first. When they say what is wrong rather "
                 "what to do, find the cause before you shoot: when a new take would not change it (the song, a subtitle, a trim, a card), fix that instead, and when that touches other shots, say which and what it costs before you do it. "
                 "Render new takes where they are needed, inspect them and record verdicts, then " + ("stop and ask the user to review them." if doc["brief"].get("review_before_edit") else
                 "assemble a new version, check that the fault is gone and say what changed." if new_version else "stop and say how they came out. Do not assemble: the user makes the next version when they are ready."))
@@ -187,8 +225,21 @@ def build_prompt(doc: dict[str, Any], task: str, message: str = "", shots: list[
             body += f"\n\nThe user adds: {message}"
     else:
         body = (f"Shots concerned: {', '.join(shots)}.\n" if shots else "") + f"The user says: {message}" + ("" if new_version else "\n\nDo not assemble a new version: the user makes it when they are ready.")
+    if review_plan and model.plan_awaits_shoot(doc) and task in ("continue", "message", "resume"):
+        if task != "resume" or (doc["director"].get("paused") or {}).get("task") not in ("shoot", "reshoot", "assemble"):
+            body += " Save any plan changes, then stop and ask the user to review the plan and press Shoot. Do not render takes."
+    if task in ("shoot", "reshoot", "continue", "resume") and model.on_the_song(doc):
+        body += (" For visual fixes, keep the take's song slice, edit timing and on-camera singing or rapping unless the user changes them. "
+                 "Keep the vocal action in the prompt and verify the mouth movements against that exact slice.")
     brief = _brief_text(doc) if task in ("plan", "shoot", "continue", "resume") else ""
-    return "\n\n".join(part for part in (header, f"Brief:\n{brief}" if brief else "", body) if part)
+    guidance = ""
+    if _focused_task(kind, task, shots):
+        guidance = ("Use this focused-shot guidance instead of loading the full directing or production-kind skills. "
+                    "Read the selected shots and their saved notes first. Change only the requested details. "
+                    "Preserve duration, trim, song cue, and generation length. If timing must change, ask the user to edit it explicitly. "
+                    "Use Showrunner's render tool if another take is needed. Use its inspection evidence and respect the review gates. "
+                    "Read a specific skill section only if it answers an unresolved question needed for this fix.")
+    return "\n\n".join(part for part in (header, guidance, f"Brief:\n{brief}" if brief else "", body) if part)
 
 
 class Director:
@@ -196,6 +247,7 @@ class Director:
         self.store, self.host, self.settle = store, host, settle or (lambda production_id: [])
         self._jobs: dict[str, Any] = {}
         self._pausing: dict[str, bool] = {}  # productions whose director stops after its current step
+        self._review_holds: dict[str, str] = {}
         self._tools: dict[str, set] = {}  # the tool calls each director job is running
         self._failures: dict[str, dict[str, int]] = {}  # a task's failed calls, by kind
         self._noted: dict[str, bool] = {}  # a note written during a batch
@@ -257,17 +309,16 @@ class Director:
             if _retry_after is not None:
                 prompt += ("\n\nThe previous turn did not save any shots. Use its draft and call the planning tools now. "
                            "Save the first shots before writing more and append the remaining shots in small batches.")
-            method = method_key(doc["brief"]["kind"])
-            if doc["director"].get("method", "") != method and (production.folder / "session" / "context.json").is_file():
-                prompt += "\n\nThe Showrunner method changed since your last task in this production: read wangp://skills/showrunner/directing" + (" and wangp://skills/showrunner/remaking" if doc["brief"]["kind"] == "remake" else "") + " again before you act."
-            job = self.host.run_director(prompt, session_dir=production.folder / "session", workspace=workspace, title=f"Showrunner - {doc['title']}", instructions=INSTRUCTIONS)
-            job.chat_events = True
-            self._jobs[production_id] = job
-            self._pausing.pop(production_id, None)
-            self._tools[production_id] = set()
-            self._live[production_id] = {"text": "", "tools": {}, "status": None, "thought": None, "stats": None}
-            self._failures[production_id] = {}
-            self._noted.pop(production_id, None)
+            kind = doc["brief"]["kind"]
+            method = doc["director"].get("method", "")
+            if not _focused_task(kind, task, shots):
+                current_method = method_key(kind)
+                if method != current_method or not (production.folder / "session" / "context.json").is_file():
+                    kind_guide = KIND_SKILLS[kind]
+                    prompt += f"\n\nRead wangp://skills/showrunner/directing and {kind_guide} for this workflow before you act."
+                else:
+                    prompt += f"\n\nReuse the directing and {KIND_SKILLS[kind]} guidance already in context. Read only a relevant section if needed."
+                method = current_method
             # A resumed task keeps the paused one's task, note, and shots.
             paused = (doc["director"].get("paused") or {}) if task == "resume" else {}
             work = {"task": paused.get("task") or "continue", "message": paused.get("message", ""), "shots": paused.get("shots") or [], "new_version": paused.get("new_version", True)} if task == "resume" else \
@@ -275,9 +326,30 @@ class Director:
             if task == "continue" and (doc["director"].get("last") or {}).get("task") == "plan" and doc["stage"] == "planning":
                 work["task"] = "plan"
             stage = {"plan": "planning", "shoot": "shooting", "reshoot": "shooting", "assemble": "editing"}.get(work["task"])
-            production.apply([{"op": "director", "fields": {"state": "queued", **work, "paused": None, "started": time.time(), "workspace": workspace, "method": method}},
-                              *([{"op": "stage", "stage": stage}] if stage else []),
-                              *([{"op": "log", "text": self._log_line(task, message, shots, new_version)}] if _retry_after is None else [])], by="user", record=False)
+            pending = work["task"] == "plan" or model.plan_awaits_shoot(doc)
+            if task == "shoot" and not shots and doc["shots"]:
+                pending = False
+            fields = {"state": "queued", **work, "paused": None, "started": time.time(), "workspace": workspace, "method": method,
+                      "plan_review_pending": pending}
+            # The worker can call a tool immediately, so persist the user's authorization first.
+            production.apply([{"op": "director", "fields": fields},
+                              *([{"op": "stage", "stage": stage}] if stage else [])], by="user", record=False)
+            try:
+                job = self.host.run_director(prompt, session_dir=production.folder / "session", workspace=workspace, title=f"Showrunner - {doc['title']}", instructions=INSTRUCTIONS)
+            except Exception:
+                production.apply([{"op": "stage", "stage": doc["stage"]},
+                                  {"op": "director", "fields": {key: doc["director"].get(key) for key in fields}}], by="system", record=False)
+                raise
+            job.chat_events = True
+            self._jobs[production_id] = job
+            self._review_holds.pop(production_id, None)
+            self._pausing.pop(production_id, None)
+            self._tools[production_id] = set()
+            self._live[production_id] = {"text": "", "tools": {}, "status": None, "thought": None, "stats": None}
+            self._failures[production_id] = {}
+            self._noted.pop(production_id, None)
+            if _retry_after is None:
+                production.apply([{"op": "log", "text": self._log_line(task, message, shots, new_version)}], by="user", record=False)
         threading.Thread(target=self._follow, args=(production_id, job, _retry_after is None), name=f"Showrunner director {production_id}", daemon=True).start()
         return self.status(production_id)
 
@@ -298,6 +370,43 @@ class Director:
         job.steer(text)
         self._noted[production_id] = True
         self.store.get(production_id).apply([{"op": "log", "text": f"Told the showrunner: {text}"}], by="user", record=False)
+
+    def queue(self, production_id: str, text: str) -> None:
+        """A message for after the current task: it waits in the production (a restart keeps it) and starts as its own task once this one ends well.
+        With nothing running, it starts now. A stopped, paused or failed task leaves the queue waiting, for the user to send or remove."""
+        text = str(text or "").strip()
+        if not text:
+            raise ValueError("Write a message for the showrunner.")
+        production = self.store.get(production_id)
+        with self._lock:
+            job = self._jobs.get(production_id)
+            director = production.snapshot()["director"]
+            if (job is not None and not job.done()) or director["state"] in ("paused", "pausing", "queued", "running"):
+                queued = [*(director.get("queued") or []), text]
+                production.apply([{"op": "director", "fields": {"queued": queued}}, {"op": "log", "text": f"For after this task: {text}"}], by="user", record=False)
+                return
+        self.start(production_id, "message", text)
+
+    def unqueue(self, production_id: str, index: int) -> None:
+        """Take a waiting message out of the queue (sent now with `send_next`, or dropped)."""
+        production = self.store.get(production_id)
+        queued = list(production.snapshot()["director"].get("queued") or [])
+        if not 0 <= index < len(queued):
+            raise ValueError("No such waiting message.")
+        queued.pop(index)
+        production.apply([{"op": "director", "fields": {"queued": queued}}], by="user", record=False)
+
+    def _next_queued(self, production_id: str) -> None:
+        """The first waiting message, as the next task."""
+        production = self.store.get(production_id)
+        queued = list(production.snapshot()["director"].get("queued") or [])
+        if not queued:
+            return
+        production.apply([{"op": "director", "fields": {"queued": queued[1:]}}], by="system", record=False)
+        try:
+            self.start(production_id, "message", queued[0])
+        except (RuntimeError, ValueError) as error:  # the showrunner became unavailable: the message waits again, at the head of the queue
+            production.apply([{"op": "director", "fields": {"queued": queued}}, {"op": "log", "text": f"Your next message waits: {error}"}], by="system", record=False)
 
     def note_waiting(self, production_id: str) -> bool:
         """The user wrote while a long batch runs: said once, for the toolbox to stop between its shots, as a note otherwise waits until the whole batch has ended."""
@@ -340,6 +449,16 @@ class Director:
     def resume(self, production_id: str, message: str = "") -> dict[str, Any]:
         return self.start(production_id, "resume", message)
 
+    def hold_for_take_review(self, production_id: str, shot: str, take: str, note: str) -> bool:
+        """Finish the current director task at a saved take that needs the user's judgment."""
+        with self._lock:
+            job = self._jobs.get(production_id)
+            if job is None or job.done() or self._pausing.get(production_id):
+                return False
+            self._review_holds[production_id] = f"{shot} {take} is saved and needs human review. {note}"
+            job.cancel()
+            return True
+
     @staticmethod
     def _paused_fields(doc: dict[str, Any]) -> dict[str, Any]:
         director = doc["director"]
@@ -361,6 +480,7 @@ class Director:
         publish = lambda kind, data=None: self.store.publish({"type": "director", "production": production_id, "event": kind, "data": data})
         live = self._live[production_id]
         retry = False
+        next_queued = False
         try:
             for event in job.events():
                 if event.kind == "queued":
@@ -414,9 +534,12 @@ class Director:
                 task = doc["director"].get("task")
                 status, error = result.status, result.error
                 reply = getattr(result, "reply", "") or result.text or ""
+                review_hold = self._review_holds.pop(production_id, None)
+                if review_hold:
+                    status, error, reply = "done", None, review_hold
                 if reply:
-                    production.apply([{"op": "log", "text": reply, "reply": True}], by="deepy", record=False)
-                incomplete = status == "done" and task == "plan" and not doc["shots"]
+                    production.apply([{"op": "log", "text": reply, "reply": True}], by="system" if review_hold else "deepy", record=False)
+                incomplete = not review_hold and status == "done" and task == "plan" and not doc["shots"]
                 if incomplete and retry_plan and not pausing:
                     production.apply([{"op": "log", "text": "No shots were saved. The showrunner will try once to save its draft."}], by="system", record=False)
                     retry = True
@@ -425,7 +548,7 @@ class Director:
                         status, error = "error", "The showrunner finished without saving any shots. Use Continue planning to try again."
                     last = {"status": status, "task": task, "text": reply, "error": error, "time": time.time()}
                     ops = [{"op": "director", "fields": {"state": "idle", "last": last}}]
-                    if status == "done" and task == "plan" and doc["stage"] == "planning":
+                    if not review_hold and status == "done" and task == "plan" and doc["stage"] == "planning":
                         ops.append({"op": "stage", "stage": "review"})
                     if status == "error":
                         ops.append({"op": "log", "text": f"The showrunner stopped with an error: {error}"})
@@ -434,7 +557,8 @@ class Director:
                     production.apply(ops, by="system", record=False)
             if not retry:
                 publish(status, last)
-                if status in ("done", "error"):
+                next_queued = status == "done" and not review_hold and bool(production.snapshot()["director"].get("queued"))
+                if not next_queued and status in ("done", "error"):
                     self._tell_user(production, error if status == "error" else None)
         except Exception as error:  # the job thread reports to the page instead of dying silently
             production.apply([{"op": "director", "fields": {"state": "idle", "last": {"status": "error", "error": str(error), "time": time.time()}}}], by="system", record=False)
@@ -443,6 +567,7 @@ class Director:
             with self._lock:
                 if self._jobs.get(production_id) is job:
                     self._pausing.pop(production_id, None)
+                    self._review_holds.pop(production_id, None)
                     self._tools.pop(production_id, None)
             job.close()
         if retry:
@@ -457,6 +582,8 @@ class Director:
                     production.apply([{"op": "director", "fields": {"state": "idle", "last": last}},
                                       {"op": "log", "text": message}], by="system", record=False)
                 publish("error", last)
+        elif next_queued:
+            self._next_queued(production_id)
 
     def _bin_output(self, production, output: dict[str, Any]) -> None:
         """Media Deepy made that no take records yet (masters, tests, songs) go to the production's bin, where the user can use them; a take

@@ -113,6 +113,10 @@ a { color: inherit; }
 .input.bare:hover { border-color: var(--line); }
 .label { font-size: 11.5px; font-weight: 600; letter-spacing: .06em; text-transform: uppercase; color: var(--muted); margin-bottom: 6px; display: flex; align-items: center; gap: 6px; }
 .field { display: flex; flex-direction: column; }
+#i-cast-photo-plan[hidden] { display: none; }
+.cast-pin-options { flex-wrap: wrap; }
+.cast-pin-options label { display: grid; gap: 4px; width: 105px; cursor: pointer; font-size: 12px; }
+.cast-pin-options img { width: 100%; height: 76px; object-fit: contain; background: var(--surface-2); border-radius: 6px; }
 .chip[hidden] { display: none; }
 .chip { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: 99px; background: var(--surface-3); border: 1px solid var(--line); font-size: 12.5px; color: var(--text-2); cursor: default; white-space: nowrap; }
 .chip svg { width: 13px; height: 13px; }
@@ -140,6 +144,9 @@ input[type=range].range::-webkit-slider-thumb { -webkit-appearance: none; width:
 /* App shell */
 .app { height: 100vh; display: flex; flex-direction: column; }
 .topbar { height: 56px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 14px; background: var(--glass); border-bottom: 1px solid var(--line); position: relative; z-index: 20; }
+.hardware-stats:not([hidden]) { display: flex; flex: none; flex-wrap: wrap; gap: 4px 16px; padding: 6px 14px; background: var(--surface-2); border-bottom: 1px solid var(--line); }
+.hardware-stat { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 2px 7px; color: var(--text-2); font-size: 12px; font-variant-numeric: tabular-nums; }
+.hardware-stat b { color: var(--text); }
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: .02em; cursor: pointer; padding: 6px 8px 6px 4px; border-radius: 10px; }
 .brand:hover { background: var(--surface-3); }
 .brand-mark { width: 28px; height: 28px; border-radius: 9px; background: var(--grad); display: grid; place-items: center; box-shadow: 0 4px 16px rgba(255, 61, 129, .35); }
@@ -361,6 +368,16 @@ input[type=range].range::-webkit-slider-thumb { -webkit-appearance: none; width:
 .painted-pairs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 .painted-thumb { position: relative; display: block; width: 100%; padding: 0; border: 0; background: none; border-radius: 8px; overflow: hidden; line-height: 0; cursor: zoom-in; }
 .painted-thumb img { width: 100%; height: auto; display: block; }
+.queued { display: flex; flex-direction: column; gap: 4px; margin-bottom: 6px; }
+.queued-item { display: flex; gap: 8px; align-items: flex-start; padding: 6px 9px; border-radius: 9px; border: 1px dashed var(--line-strong); background: var(--surface-2); font-size: 12.5px; color: var(--text-2); }
+.queued-item svg { width: 14px; height: 14px; flex: none; margin-top: 2px; }
+.end-pick { display: flex; flex-direction: column; padding: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--surface-2); color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.end-pick:hover { border-color: var(--line-strong); }
+.end-pick .end-art { aspect-ratio: 16 / 9; display: grid; place-items: center; background: rgba(127, 127, 127, .12); color: var(--text-2); }
+.end-pick .end-art img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.end-pick .end-art svg { width: 22px; height: 22px; }
+.end-pick .end-text { padding: 6px 9px; font-size: 12px; line-height: 1.35; color: var(--text-2); }
+.end-pick .end-text b { display: block; color: var(--text); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
 .painted-thumb span { position: absolute; left: 4px; bottom: 4px; padding: 2px 6px; border-radius: 5px; background: rgba(0, 0, 0, .6); color: #fff; font-size: 11px; line-height: 1.3; }
 .player video, .player img { width: 100%; height: 100%; object-fit: contain; display: block; background: #000; }
 .player .compare { position: absolute; inset: 0; overflow: hidden; }
@@ -475,7 +492,8 @@ input[type=range].range::-webkit-slider-thumb { -webkit-appearance: none; width:
 .cast-card { border-radius: 18px; background: var(--surface); border: 1px solid var(--line); overflow: hidden; display: flex; flex-direction: column; transition: border-color .15s, box-shadow .15s; }
 .cast-card.over { border-color: var(--cyan); box-shadow: 0 0 0 2px rgba(56, 225, 208, .4); }
 .cast-hero { position: relative; aspect-ratio: 4/3; background: var(--surface-3); }
-.cast-hero img { width: 100%; height: 100%; object-fit: cover; object-position: 50% 18%; display: block; cursor: zoom-in; }  /* portraits keep the face */
+.cast-hero img { width: 100%; height: 100%; object-fit: contain; display: block; cursor: zoom-in; }
+.cast-photo-preview { display: block; max-width: calc(100vw - 48px); max-height: calc(100dvh - 48px); border-radius: 12px; box-shadow: var(--shadow-lg); cursor: zoom-out; }
 .cast-hero .ph { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); text-align: center; padding: 20px; gap: 8px; }
 .cast-hero .ph svg { width: 34px; height: 34px; }
 .cast-hero .lock { position: absolute; right: 10px; top: 10px; }
@@ -787,7 +805,10 @@ input[type=range].range::-webkit-slider-thumb { -webkit-appearance: none; width:
 /* Cast: a shorter card, removable pictures, a name that looks editable */
 .cast-hero { aspect-ratio: auto; height: 220px; }
 .cast-views .view { position: relative; flex: none; }
+.cast-views .view:has(.photo-purpose) { display: grid; align-content: start; gap: 4px; }
+.cast-views .photo-purpose { width: 116px; font-size: 12px; padding: 4px 6px; }
 .cast-views .view .x { position: absolute; right: -4px; top: -4px; width: 18px; height: 18px; border-radius: 50%; border: 0; background: rgba(0, 0, 0, .7); color: #fff; display: none; place-items: center; cursor: pointer; padding: 0; }
+.cast-views .view:has(.photo-purpose) .x { left: 40px; right: auto; }
 .cast-views .view .x svg { width: 11px; height: 11px; }
 .cast-views .view:hover .x { display: grid; }
 .cast-name { font-weight: 700; font-size: 16px; }

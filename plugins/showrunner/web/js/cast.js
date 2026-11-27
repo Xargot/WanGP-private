@@ -5,6 +5,19 @@ import { api } from './api.js';
 import { icon, esc, art, h, fieldSaver, pickFiles, confirmDialog, promptDialog, toast, availability, AUDIO_ACCEPT, personFields } from './ui.js';
 import { BIN_TYPE } from './storyboard.js';
 
+const PHOTO_PURPOSES = [
+  ['', 'Unlabeled'], ['full_body', 'Full body'], ['front_face', 'Front close-up'],
+  ['left_profile', 'Left profile'], ['right_profile', 'Right profile'], ['back_head', 'Back of head'],
+];
+
+function photoPurpose(member, path, index) {
+  const current = member.photo_roles?.[path] || '';
+  return `<select class="select photo-purpose" data-photo-role="${esc(path)}"
+    aria-label="${esc(member.name || 'Cast member')} photo ${index + 1} purpose"
+    title="Choose what this photo shows. Showrunner uses the label to match the camera angle.">${PHOTO_PURPOSES.map(([role, label]) =>
+      `<option value="${role}" ${role === current ? 'selected' : ''}>${label}</option>`).join('')}</select>`;
+}
+
 // The shots a cast member appears in that already have a take.
 function shot_ids(member) { return state.doc.shots.filter(shot => shot.cast.includes(member.id) && shot.takes.length).map(shot => shot.id); }
 
@@ -54,7 +67,7 @@ export function mountCast(container) {
       return `<article class="cast-card" data-cast="${member.id}">
         <div class="cast-hero">${master ? `<img src="${actions.file(master)}" alt="">` : `<div class="ph" style="${art(member.id, member.name)}"><div>${icon('image')}<div style="color:#fff;margin-top:6px">Drop a photo here</div></div></div>`}
           <button class="btn small icon lock ${member.locked ? 'active' : ''}" data-lock title="${member.locked ? 'Locked' : 'Lock: the showrunner keeps this look'}">${icon(member.locked ? 'lock' : 'unlock')}</button></div>
-        <div class="cast-views">${member.images.map(path => `<span class="view"><img src="${actions.file(path)}" data-view="${esc(path)}" class="${path === member.master ? 'on' : ''}" title="${path === member.master ? 'The reference picture of every shot' : 'Click: make it the reference picture'}" alt=""><button class="x" data-drop-image="${esc(path)}" title="Remove this picture">${icon('x')}</button></span>`).join('')}
+        <div class="cast-views">${member.images.map((path, index) => `<span class="view"><img src="${actions.file(path)}" data-view="${esc(path)}" class="${path === member.master ? 'on' : ''}" title="${path === member.master ? 'The default reference photo' : 'Make this the default reference photo'}" alt=""><button class="x" data-drop-image="${esc(path)}" title="Remove this picture">${icon('x')}</button>${place ? '' : photoPurpose(member, path, index)}</span>`).join('')}
           <button class="btn small icon" data-add-image title="Add pictures" style="width:54px;height:54px;flex:none">${icon('plus')}</button></div>
         <div class="cast-body">
           <input class="input cast-name" data-field="name" value="${esc(member.name)}" placeholder="Name" title="Name: click to edit">
@@ -90,7 +103,7 @@ export function mountCast(container) {
       card.querySelector('[data-reshoot-cast]')?.addEventListener('click', () => { save.flush(); actions.direct('reshoot', `${member.name || id} changed: shoot again the shots showing them, with their look and voice as they are now.`, shot_ids(member)); });
       card.querySelector('[data-new-picture]').onclick = () => { save.flush(); actions.direct('message', `Make a new reference picture of ${member.name || id} (${id}) from their description as it is now, make it their master, and tell me which shots should be shot again with it.`); };
       card.querySelector('.cast-hero img')?.addEventListener('click', event => {  // the whole picture, uncropped
-        const back = h(`<div class="modal-back"><img src="${event.target.src}" alt="" style="max-width:calc(100% - 48px);max-height:calc(100% - 48px);border-radius:12px;box-shadow:var(--shadow-lg);cursor:zoom-out"></div>`);
+        const back = h(`<div class="modal-back"><img src="${event.target.src}" alt="" class="cast-photo-preview"></div>`);
         const close = () => { back.remove(); document.removeEventListener('keydown', keys); };
         const keys = key => { if (key.key === 'Escape') { key.stopPropagation(); close(); } };
         back.onclick = close;
@@ -98,6 +111,14 @@ export function mountCast(container) {
         document.getElementById('overlay-root').append(back);
       });
       card.querySelectorAll('[data-view]').forEach(image => image.onclick = () => actions.ops([{ op: 'update_cast', cast: id, fields: { master: image.dataset.view } }]));
+      card.querySelectorAll('[data-photo-role]').forEach(select => select.addEventListener('change', async () => {
+        try {
+          await actions.ops([{ op: 'label_cast_photo', cast: id, path: select.dataset.photoRole, role: select.value || null }]);
+        } catch (error) {
+          select.value = member.photo_roles?.[select.dataset.photoRole] || '';
+          toast(error.message, 'error');
+        }
+      }));
       card.querySelector('[data-add-image]').onclick = async () => { const files = await pickFiles('image/*'); if (files.length) actions.upload(files, 'cast', id); };
       card.querySelectorAll('[data-drop-image]').forEach(button => button.onclick = event => {
         event.stopPropagation();

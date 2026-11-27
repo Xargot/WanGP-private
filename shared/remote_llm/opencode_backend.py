@@ -7,6 +7,7 @@ import getpass
 import json
 import mimetypes
 import queue
+import re
 import secrets
 import shutil
 import subprocess
@@ -29,10 +30,11 @@ from .lmstudio_handoff import lmstudio_inference, loaded_context_window
 
 OPENCODE_PROGRESS_INSTRUCTIONS = """For work with multiple meaningful steps, send concise user-facing progress updates as short text messages before and between tool calls. Keep progress updates separate from the final answer, and do not reveal hidden reasoning."""
 OPENCODE_MCP_SERVER = "wangp"  # OpenCode declares MCP tools as <server>_<tool>
-OPENCODE_TOOL_NAMES_INSTRUCTIONS = f"""Tools that these instructions name without the {OPENCODE_MCP_SERVER}_ prefix are declared with it: call mcp_resource as {OPENCODE_MCP_SERVER}_mcp_resource."""
+OPENCODE_TOOL_NAMES_INSTRUCTIONS = f"""Tools that these instructions name without the {OPENCODE_MCP_SERVER}_ prefix are declared with it: call mcp_resource as {OPENCODE_MCP_SERVER}_mcp_resource. Invoke these tools through the registered function interface. Tool-call markup in a reply does not run anything."""
 OPENCODE_RETRY_LIMIT_S = 300  # a provider retry further away than this (a usage limit) ends the turn with its message
 OPENCODE_TOOL_TIMEOUT_MS = 24 * 3600 * 1000  # OpenCode fails an MCP call after 60 s by default; WanGP bounds job waits itself and scripts and plugin actions can take hours
 OPENCODE_START_TIMEOUT_S = 15
+OPENCODE_INSPECTION_TIMEOUT_S = 180
 OPENCODE_STOP_GRACE_S = 2
 LMSTUDIO_CONTEXT_CACHE_S = 5
 OPENCODE2_TURN_END = {"session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"}
@@ -88,6 +90,20 @@ def _opencode_tools(tools: Sequence[dict[str, Any]]) -> tuple[list[dict[str, Any
             originals[exposed] = name
             renamed.append({**definition, "function": {**function, "name": exposed}})
     return renamed, originals
+
+
+def _printed_tool_name(answer: str, registered: set[str]) -> str:
+    """Recognize a terminal, unfenced tool block for a registered tool. Its arguments are never read or executed."""
+    text = answer.rsplit("</think>", 1)[-1].rstrip()
+    before, opening, body = text.rpartition("<tool_call>")
+    if not opening or before.rsplit("\n", 1)[-1].strip():
+        return ""
+    # A code sample could end with tags while its markdown fence is still open.
+    fences = re.findall(r"(?m)^[ \t]*(?:\x60{3,}|~{3,})", before)
+    if len(fences) % 2:
+        return ""
+    match = re.fullmatch(r"\s*<function=([\w-]+)>.*</function>\s*</tool_call>", body, flags=re.S)
+    return match[1] if match is not None and match[1] in registered else ""
 
 
 class OpenCodeBackend:
@@ -247,6 +263,8 @@ class OpenCodeBackend:
     def _ensure_session(self, system_prompt: str, tools: Sequence[dict[str, Any]]) -> None:
         self._ensure_server()
         if self._session_id:
+            if self._api == 2 and self.toolbox is not None and tools:
+                self._ensure_v2_tools(tools)
             return
         if self._api == 2:
             return self._ensure_session_v2(tools)
@@ -278,13 +296,39 @@ class OpenCodeBackend:
         self._instructions = ""
         self._request("PATCH", f"/api/session/{self._session_id}", json={"title": "WanGP Deepy"})  # named: OpenCode does not ask the model for a title
         if has_tools:
-            url = self._start_bridge(tools)
-            try:
-                self._request("PUT", f"/api/experimental/mcp/{OPENCODE_MCP_SERVER}", json={"config": {"type": "remote", "url": url, "oauth": False, "codemode": False, "timeout": {"execution": OPENCODE_TOOL_TIMEOUT_MS}}}, timeout=15)
-            except Exception:
+            self._ensure_v2_tools(tools)
+
+    def _v2_tool_status(self) -> str | None:
+        try:
+            servers = self._request("GET", "/api/mcp", timeout=10).get("data")
+        except RuntimeError:
+            return None  # Some releases do not expose status discovery.
+        if not isinstance(servers, list):
+            return None
+        return next(((item.get("status") or {}).get("status", "") for item in servers
+                     if item.get("name") == OPENCODE_MCP_SERVER), "")
+
+    def _ensure_v2_tools(self, tools: Sequence[dict[str, Any]]) -> None:
+        # OpenCode can lose the MCP registration while the Deepy session and bridge are still alive.
+        existing_url = self._bridge.url if self._bridge is not None else ""
+        if existing_url and self._v2_tool_status() == "connected":
+            return
+        url = existing_url or self._start_bridge(tools)
+        try:
+            self._request("PUT", f"/api/experimental/mcp/{OPENCODE_MCP_SERVER}",
+                          json={"config": {"type": "remote", "url": url, "oauth": False, "codemode": False,
+                                           "timeout": {"execution": OPENCODE_TOOL_TIMEOUT_MS}}}, timeout=15)
+            deadline = time.monotonic() + 10
+            # Registration can return before OpenCode has discovered the tools on the bridge.
+            while (status := self._v2_tool_status()) not in (None, "connected"):
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f"WanGP's tool connection did not become ready ({status or 'missing'}).")
+                time.sleep(0.15)
+        except RuntimeError as error:
+            if not existing_url and self._bridge is not None:
                 self._bridge.close()
                 self._bridge = None
-                raise
+            raise RuntimeError(f"OpenCode could not connect WanGP's tools. {error}") from error
 
     def _model(self) -> dict[str, str] | None:
         provider, model = str(self.profile.get("provider", "") or "").strip(), str(self.profile.get("model", "") or "").strip()
@@ -350,7 +394,55 @@ class OpenCodeBackend:
         with lmstudio_inference(self.profile, call_tool, should_stop) as admitted_tool:
             if admitted_tool is None:
                 return ""
-            return self._run_turn(text, system_prompt=system_prompt, tools=tools, images=images, on_event=on_event, call_tool=admitted_tool, should_stop=should_stop)
+            if not tools or self.toolbox is None:
+                return self._run_turn(text, system_prompt=system_prompt, tools=tools, images=images, on_event=on_event, call_tool=admitted_tool, should_stop=should_stop)
+            return self._turn_with_tool_recovery(text, system_prompt, tools, images, on_event, admitted_tool, should_stop)
+
+    def _turn_with_tool_recovery(self, text, system_prompt, tools, images, on_event, call_tool, should_stop) -> str:
+        _exposed, originals = _opencode_tools(tools)
+        registered = set(originals.values()) | {f"{OPENCODE_MCP_SERVER}_{name}" for name in originals}
+        attempted_tool = False
+        final_events: list[BackendEvent] = []
+
+        def invoke(name, arguments):
+            nonlocal attempted_tool
+            attempted_tool = True
+            return call_tool(name, arguments)
+
+        def emit(event):
+            if event.kind in {"commentary_promote", "text_delta"}:
+                final_events.append(event)
+            else:
+                on_event(event)
+
+        def run(prompt, attachments):
+            return self._run_turn(prompt, system_prompt=system_prompt, tools=tools, images=attachments,
+                                  on_event=emit, call_tool=invoke, should_stop=should_stop)
+
+        def discard_printed_answer():
+            for event in final_events:
+                if event.kind == "commentary_promote":
+                    on_event(BackendEvent("commentary_remove", data=event.data))
+            final_events.clear()
+
+        answer = run(text, images)
+        if _printed_tool_name(answer, registered) and not self._abort and not should_stop():
+            discard_printed_answer()
+            if attempted_tool:
+                raise RuntimeError("OpenCode printed a tool call as text. Earlier tools already ran in this turn, so Deepy stopped before retrying.")
+            on_event(BackendEvent("provider_retry", "A tool call was printed as text. Asking for a real call once."))
+            if self._abort or should_stop():
+                return ""
+            answer = run("Continue the original request. The last reply showed tool-call markup as text and no tool was invoked. "
+                         "Use the registered tool interface if the action is still needed. If you cannot invoke the tool, report that plainly.", [])
+            if _printed_tool_name(answer, registered):
+                discard_printed_answer()
+                if self._abort or should_stop():
+                    return ""
+                raise RuntimeError("OpenCode still printed a tool call as text after one retry. The printed call was never submitted.")
+        for event in final_events:
+            on_event(event)
+        return answer
 
     def _run_turn(self, text: str, *, system_prompt: str, tools: Sequence[dict[str, Any]], images: Sequence[str], on_event: EventCallback, call_tool: ToolCallback, should_stop: StopCallback) -> str:
         self._call_tool = call_tool
@@ -365,7 +457,7 @@ class OpenCodeBackend:
         body: dict[str, Any] = {
             "parts": [{"type": "text", "text": str(text or "")}],
             "system": self._system_text(system_prompt, tools),
-            "tools": {"*": False, f"{OPENCODE_MCP_SERVER}_*": True},  # OpenCode's own tools stay off, including the ones later versions add
+            "tools": {"*": False, f"{OPENCODE_MCP_SERVER}_*": bool(tools)},  # OpenCode's own tools stay off, including the ones later versions add; WanGP's too in a turn without tools (the server shares them between sessions)
         }
         if model := self._model():
             body["model"] = model
@@ -651,8 +743,22 @@ class OpenCodeBackend:
             on_event(BackendEvent("commentary_promote", part, {"item_id": key}))
         return "".join(part for _key, part in final_parts).strip()
 
-    def one_shot(self, text: str, *, system_prompt: str, images: Sequence[str], max_output_tokens: int) -> str:
-        return self.run_turn(text, system_prompt=system_prompt, tools=[], images=images, on_event=lambda _event: None, call_tool=lambda _name, _args: {}, should_stop=lambda: False)
+    def one_shot(self, text: str, *, system_prompt: str, images: Sequence[str], max_output_tokens: int, should_stop: StopCallback | None = None) -> str:
+        deadline = time.monotonic() + OPENCODE_INSPECTION_TIMEOUT_S
+
+        def stop():
+            return (should_stop is not None and should_stop()) or time.monotonic() >= deadline
+
+        try:
+            result = self.run_turn(text, system_prompt=system_prompt, tools=[], images=images,
+                                   on_event=lambda _event: None, call_tool=lambda _name, _args: {}, should_stop=stop)
+        except RuntimeError as error:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("OpenCode inspection timed out.") from error
+            raise
+        if time.monotonic() >= deadline:
+            raise TimeoutError("OpenCode inspection timed out.")
+        return result
 
     def interrupt(self) -> None:
         self._abort = True

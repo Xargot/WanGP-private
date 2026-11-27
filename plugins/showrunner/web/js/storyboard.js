@@ -40,15 +40,37 @@ export function shootTime(doc, shots, ready) {
 }
 
 // The picture size of the shots, beside their number: measured on the takes, else what their model makes of the format, whatever anyone says of it.
-const sizes = { key: '', value: null, ready: new Set() };
-function frameSizes(doc, ready) {
-  const key = JSON.stringify([doc.id, doc.brief.aspect, doc.brief.resolution, doc.brief.templates, doc.shots.map(shot => [shot.id, shot.included, shot.generation?.template, shot.generation?.settings?.resolution, shot.chosen_take, shot.takes.length])]);
+const sizes = { key: '', value: null, warnings: [], castPhotos: {}, ready: new Set(), loaded: false };
+function loadFrameSizes(doc, ready) {
+  const labeled = doc.cast.some(member => Object.keys(member.photo_roles || {}).length);
+  const key = JSON.stringify([doc.id, doc.brief.aspect, doc.brief.resolution, doc.brief.templates,
+    doc.cast.map(member => [member.id, member.name, member.master, member.images, member.looks, member.photo_roles]),
+    doc.shots.map(shot => [shot.id, shot.included, shot.locked, shot.section, shot.cast,
+      shot.generation?.template, shot.generation?.settings?.resolution, shot.generation?.settings?.image_refs, shot.chosen_take, shot.takes.length,
+      labeled && [shot.camera, shot.intent, shot.title, shot.duration_s, shot.source_range, shot.continues, shot.start_from, shot.end_on, shot.generation?.settings]])]);
   if (sizes.key !== key) {
     if (sizes.key && JSON.parse(sizes.key)[0] !== doc.id) sizes.value = null;  // never another production's
-    Object.assign(sizes, { key, ready: new Set() });
-    api.sizes(doc.id).then(result => { if (sizes.key === key) { sizes.value = result.sizes; sizes.ready.forEach(call => call()); } }).catch(() => {});
+    Object.assign(sizes, { key, warnings: [], castPhotos: {}, ready: new Set(), loaded: false });
+    api.sizes(doc.id).then(result => {
+      if (sizes.key !== key) return;
+      sizes.value = result.sizes;
+      sizes.warnings = result.reference_warnings || [];
+      sizes.castPhotos = result.cast_photo_plan || {};
+      sizes.loaded = true;
+      sizes.ready.forEach(call => call());
+      sizes.ready.clear();
+    }).catch(() => {});
   }
-  sizes.ready.add(ready);
+  if (!sizes.loaded && ready) sizes.ready.add(ready);
+}
+
+export function shotCastPhotoPlan(doc, shotId, ready) {
+  loadFrameSizes(doc, ready && (() => ready(sizes.castPhotos[shotId] || [])));
+  return sizes.castPhotos[shotId] || [];
+}
+
+function frameSizes(doc, ready) {
+  loadFrameSizes(doc, ready);
   if (!sizes.value) return '';
   const groups = new Map(), shown = size => size ? size.replace('x', '×') : 'the size of their reference';
   for (const { size, shot } of Object.values(sizes.value)) {
@@ -148,7 +170,9 @@ export function mountStoryboard(container, doc) {
     const again = selected.length && !targets.length ? shootable.filter(shot => shot.takes.length) : [];  // another take of each now, as the shot panel's Render again
     const review = doc.brief.review_before_edit, approved = shot => actions.take(shot)?.verdict?.by === 'user' && actions.take(shot).verdict.ok;
     const waiting = review && !todo ? doc.shots.filter(shot => shot.included && !approved(shot)).length : 0;  // the showrunner waits for them before the edit
-    tools.innerHTML = `<div class="col" style="gap:0;min-width:0"><h2>Storyboard</h2><span class="stat" style="white-space:nowrap">${doc.shots.length} shots · ${formatDuration(total)} · ${doc.shots.length ? frameSizes(doc, renderTools) : ''}${review ? `<span style="color:var(--green)">${counts('approved')} approved</span> · <span style="color:var(--amber)">${counts('rendered')} to review</span>` : ''}</span></div>
+    const pictureSizes = doc.shots.length ? frameSizes(doc, renderTools) : '';
+    const warningOpen = tools.querySelector('#reference-warning')?.open;
+    tools.innerHTML = `<div class="col" style="gap:0;min-width:0"><h2>Storyboard</h2><span class="stat" style="white-space:nowrap">${doc.shots.length} shots · ${formatDuration(total)} · ${pictureSizes}${review ? `<span style="color:var(--green)">${counts('approved')} approved</span> · <span style="color:var(--amber)">${counts('rendered')} to review</span>` : ''}</span></div>
       <span class="sep"></span><div class="filters">${FILTERS.filter(([key]) => review || key !== 'review' || state.filter === 'review').map(([key, label]) => `<button class="chip clickable ${state.filter === key ? 'on' : ''}" data-filter="${key}">${label}</button>`).join('')}</div>
       <div class="row" style="margin-left:auto;flex-wrap:nowrap">
       <input type="range" class="range" id="density" min="180" max="420" step="10" value="${state.cardWidth}" style="width:96px" title="Card size">
@@ -162,7 +186,10 @@ export function mountStoryboard(container, doc) {
       ${targets.length ? `<button class="btn small ${todo || final || selected.length ? 'primary' : ''}" id="shoot" ${availability(final || alone ? actions.renderBlocked() : actions.directorBlocked(), final ? `Renders them at ${doc.brief.resolution} now, with the prompt, seed and pictures of their takes: no language model, and nobody looks at the takes` : alone ? 'Renders them now, one after the other, from what they say: nobody checks the takes' : !selected.length && todo ? `The showrunner shoots the shots without a take and the ones marked for a redo, then ${review ? 'waits for your review before the edit' : 'assembles the edit'}` : `The showrunner renders them${doc.brief.draft_resolution ? ` at ${doc.brief.draft_resolution}` : ''} and looks at the takes`)}>${icon(final ? 'bolt' : 'clapper')} ${alone && !final ? 'Render' : 'Shoot'} ${count(targets.length, 'shot')}</button>` : ''}
       ${again.length ? `<button class="btn small primary" id="reshoot-now" ${availability(actions.renderBlocked(), `Another take of each now at ${final || !doc.brief.draft_resolution ? doc.brief.resolution : doc.brief.draft_resolution}, with the same prompt and pictures and a new seed, without the showrunner`)}>${icon('refresh')} Render ${count(again.length, 'shot')} again</button>` : ''}
       ${!doc.shots.length ? `<button class="btn primary small" id="plan" ${availability(actions.directorBlocked() || actions.planBlocked(doc))}>${icon('wand')} Plan with the showrunner${doc.brief.plan_first ? '' : ' and shoot'}</button>`
-        : todo ? '' : `<button class="btn ${final || selected.length ? '' : 'primary'} small" id="assemble" ${availability(actions.assembleBlocked(doc), 'Every shot has a take: assemble the edit now (texts, sound, subtitles); the showrunner panel can also assemble and check it')}>${icon('film')} Assemble</button>`}</div>`;
+        : todo ? '' : `<button class="btn ${final || selected.length ? '' : 'primary'} small" id="assemble" ${availability(actions.assembleBlocked(doc), 'Every shot has a take: assemble the edit now (texts, sound, subtitles); the showrunner panel can also assemble and check it')}>${icon('film')} Assemble</button>`}</div>
+      ${doc.shots.length && sizes.warnings.length ? `<div class="banner" style="flex-basis:100%;margin:0">${icon('alert')}
+        <details id="reference-warning"${warningOpen ? ' open' : ''}><summary>Check shot references before shooting</summary>
+        <ul>${sizes.warnings.map(warning => `<li>${esc(warning)}</li>`).join('')}</ul></details></div>` : ''}`;
     tools.querySelectorAll('[data-filter]').forEach(button => button.onclick = () => showFilter(button.dataset.filter));
     tools.querySelector('#density').oninput = event => { state.cardWidth = +event.target.value; localStorage.setItem('sr.card', state.cardWidth); board.style.setProperty('--card-w', `${state.cardWidth}px`); };
     tools.querySelector('#add').onclick = () => {

@@ -85,9 +85,24 @@ def script_problem(arguments: dict[str, Any] | None) -> str:
     return ""
 
 
+def _unqualified_read_plugin(toolboxes, action, arguments) -> str | None:
+    """Resolve only Showrunner's read-only production action when its name is unique."""
+    if action != "production" or not isinstance(arguments, dict):
+        return None
+    production = arguments.get("production")
+    if not isinstance(production, str) or not production.strip():
+        return None
+    matches = [name for name, box in toolboxes.items() if action in box.actions]
+    return "showrunner" if matches == ["showrunner"] else None
+
+
 def transcript_label(arguments: dict[str, Any] | None, humanize: Callable[[Any], str]) -> str:
     arguments = dict(arguments or {})
-    box = active_toolboxes().get(str(arguments.get("plugin") or ""))
+    toolboxes = active_toolboxes()
+    plugin = arguments.get("plugin")
+    if plugin is None:
+        plugin = _unqualified_read_plugin(toolboxes, arguments.get("action"), arguments.get("arguments"))
+    box = toolboxes.get(str(plugin or ""))
     if box is None:
         return "Explore Plugins"
     action = str(arguments.get("action") or "").strip()
@@ -254,6 +269,8 @@ def register(mcp, session, jobs, policy, *, allow_async: bool, virtualized: bool
             arguments = dict(arguments)                                                                   # {"arguments": {"plugin", "action"?, "arguments"}}
             plugin, action = arguments.pop("plugin"), action or arguments.pop("action", None)
             arguments = arguments.pop("arguments", arguments)
+        if plugin is None:
+            plugin = _unqualified_read_plugin(toolboxes, action, arguments)
         if not plugin:
             if action or arguments:
                 raise ValueError(f"Name the plugin beside action: {{\"plugin\": \"<plugin>\", \"action\": \"{action or '<action>'}\", \"arguments\": {{...}}}}. Plugins: {', '.join(toolboxes)}. Nothing was executed.")

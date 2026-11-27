@@ -20,6 +20,7 @@ async function call(method, path, body) {
 
 export const api = {
   state: () => call('GET', 'state'),
+  hardwareStats: () => call('GET', 'hardware-stats'),
   create: (title, kind, brief = {}) => call('POST', 'productions', { title, kind, brief }),
   get: id => call('GET', `productions/${id}`),
   ops: (id, ops, base_revision = null) => call('POST', `productions/${id}/ops`, { ops, base_revision }),
@@ -41,6 +42,8 @@ export const api = {
   director: id => call('GET', `productions/${id}/director`),
   direct: (id, task, message = '', shots = [], newVersion = true) => call('POST', `productions/${id}/director`, { task, message, shots, new_version: newVersion }),
   steer: (id, text) => call('POST', `productions/${id}/director/steer`, { text }),
+  queue: (id, text) => call('POST', `productions/${id}/director/queue`, { text }),
+  unqueue: (id, index) => call('POST', `productions/${id}/director/queue/${index}/remove`),
   stop: id => call('POST', `productions/${id}/director/stop`),
   pause: (id, now = false) => call('POST', `productions/${id}/director/pause${now ? '?now=true' : ''}`),
   resume: (id, message = '') => call('POST', `productions/${id}/director/resume`, { message }),
@@ -48,6 +51,8 @@ export const api = {
   renderNow: (id, shots, final = false, newSeed = null) => call('POST', `productions/${id}/render`, { shots, final, new_seed: newSeed }),
   songVoice: (id, singers) => call('POST', `productions/${id}/song-voice`, { singers }),
   singerVoice: () => call('GET', 'singer-voice'),
+  upscalers: () => call('GET', 'upscalers'),
+  upscale: (id, version, process, multiplier) => call('POST', `productions/${id}/versions/${version}/upscale`, { process, multiplier }),
   detachSound: (id, shot) => call('POST', `productions/${id}/shots/${shot}/detach-sound`),
   cancelRender: (id, shot) => call('POST', `productions/${id}/shots/${shot}/cancel`),
   assemble: id => call('POST', `productions/${id}/assemble`),

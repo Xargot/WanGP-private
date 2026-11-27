@@ -92,10 +92,9 @@
             }
         }
         for (const button of document.querySelectorAll('.wangp-lora-download-row > button')) {
-            button.setAttribute('aria-label', 'Download');
+            if (button.getAttribute('aria-label') !== 'Download') button.setAttribute('aria-label', 'Download');
         }
     };
-    window.wangpRefreshSettingsTools();
     let inputModeFrame = 0;
     const inputModeHelp = {"": "Text Prompt", S: "Start with an Image", V: "Continue an Uploaded Video", L: "Continue the Last Generated Video"};
     const inputModeShortLabels = {"": "Text", S: "Start image", V: "Continue Video", L: "Last Video"};
@@ -398,6 +397,21 @@
     window.visualViewport?.addEventListener('scroll', scheduleActionAppearance);
     // Form rebuilds register their new bars; resize handles visibility and geometry.
     window.wangpRefreshActionBars = scheduleActionAppearance;
+    // Several Gradio continuations can finish in the same frame. Wait for
+    // layout as before, then attach once to the settled form for that frame.
+    let formToolsFrame = 0;
+    window.wangpRefreshFormTools = function() {
+        if (formToolsFrame) return;
+        formToolsFrame = requestAnimationFrame(() => {
+            formToolsFrame = 0;
+            requestAnimationFrame(() => {
+                window.wangpPromptTools?.attach?.(document);
+                window.wangpRefreshInputModes(); // also lays out Settings tools
+                window.wangpRefreshActionBars();
+                window.__wangpMagicMaskNS.scheduleMount();
+            });
+        });
+    };
     scheduleActionAppearance();
     document.addEventListener('click', (event) => {
         const closeButton = event.target.closest('button[aria-label="Close"]');
@@ -588,6 +602,48 @@
     const targetNode = document.querySelector('gradio-app');
     if (targetNode) {
         observer.observe(targetNode, { childList: true, subtree: true });
+        let strip, navigation;
+        const updateNavigation = () => {
+            const max = strip.scrollWidth - strip.clientWidth;
+            navigation.hidden = max <= 1;
+            navigation.firstElementChild.disabled = strip.scrollLeft <= 1;
+            navigation.lastElementChild.disabled = strip.scrollLeft >= max - 1;
+        };
+        const stripResize = new ResizeObserver(updateNavigation);
+        const mountNavigation = () => {
+            stripResize.disconnect();
+            navigation?.remove();
+            strip = targetNode.querySelector('#gallery .gallery-container > .preview > .thumbnails');
+            if (!strip) return;
+            const currentStrip = strip;
+            navigation = document.createElement('div');
+            navigation.className = 'wangp-gallery-navigation';
+            navigation.setAttribute('role', 'group');
+            navigation.setAttribute('aria-label', 'Gallery thumbnail navigation');
+            for (const [direction, name, arrow] of [[-1, 'left', '←'], [1, 'right', '→']]) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.textContent = arrow;
+                button.setAttribute('aria-label', `Scroll thumbnails ${name}`);
+                button.onclick = () => {
+                    const overlap = currentStrip.firstElementChild?.offsetWidth || 0;
+                    currentStrip.scrollLeft += direction * Math.max(1, currentStrip.clientWidth - overlap);
+                    updateNavigation();
+                };
+                navigation.append(button);
+            }
+            strip.after(navigation);
+            strip.addEventListener('scroll', () => {
+                if (strip === currentStrip) updateNavigation();
+            }, {passive: true});
+            stripResize.observe(strip);
+            updateNavigation();
+        };
+        new MutationObserver(mutations => {
+            if (!strip?.isConnected) mountNavigation();
+            else if (mutations.some(({target}) => strip.contains(target))) updateNavigation();
+        }).observe(targetNode, {childList: true, subtree: true});
+        mountNavigation();
         ['loadedmetadata', 'seeked', 'pause', 'click'].forEach((eventName) => {
             document.addEventListener(eventName, (event) => handleGalleryVideoEvent(event, true), true);
         });

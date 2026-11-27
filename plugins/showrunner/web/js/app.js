@@ -34,6 +34,8 @@ const STAGE_VIEWS = { brief: ['brief', null, 'opens the Brief'], planning: ['sto
   shooting: ['storyboard', 'todo', 'shows the shots still to shoot on the Board'], editing: ['timeline', null, 'opens the Timeline'], delivered: ['deliver', null, 'opens Deliver'] };
 const openStage = () => STAGES.find(([key]) => STAGE_VIEWS[key][0] === state.view && (!STAGE_VIEWS[key][1] || STAGE_VIEWS[key][1] === state.filter))?.[0];
 const app = document.getElementById('app');
+const shellTop = `<header class="topbar" id="topbar"></header>
+  <section class="hardware-stats" id="hardware-stats" aria-label="System usage" aria-live="off" hidden></section>`;
 let stopEvents = null, mounted = null, inspector = null, director = null, conversation = null, bin = null, catalogStop = null;
 
 // Theme: follow the WanGP page when embedded, else the system; the toggle overrides it.
@@ -97,6 +99,12 @@ export const actions = {
       renderTopbar();
       return status;
     } catch (error) { toast(error.message, 'error', 7000); }
+  },
+  async queue(text) {  // for after the current task
+    try { await api.queue(state.pid, text); } catch (error) { toast(error.message, 'error', 6000); }
+  },
+  async unqueue(index) {
+    try { await api.unqueue(state.pid, index); } catch (error) { toast(error.message, 'error', 6000); }
   },
   async steer(text) {
     try { await api.steer(state.pid, text); } catch (error) { toast(error.message, 'error', 6000); }
@@ -274,6 +282,12 @@ function eventsFor(pid) {
       else if (event.done) toast('The song is sung in its new voice. The former version is in the bin.', 'ok');
       mounted?.songVoice?.();
     },
+    upscale: event => {  // a version made larger, from Deliver
+      state.upscaling = event.done ? null : { version: event.version, progress: event.progress, status: event.status };
+      if (event.error) toast(`The version could not be upscaled: ${event.error}`, 'error', 8000);
+      else if (event.done) toast('The upscaled version is ready: it is the newest in Versions.', 'ok');
+      mounted?.upscaling?.();
+    },
     assemble: event => {
       if (!state.userAssembling) {  // an assembly the user started reports on its own button
         if (event.state === 'done') toast('The edit is assembled: watch it in Deliver.', 'ok');
@@ -351,13 +365,14 @@ async function reportChanges(outcome) {
 function renderShell() {
   inspector = director = conversation = bin = null;  // their DOM is rebuilt below
   app.innerHTML = `
-    <header class="topbar" id="topbar"></header>
+    ${shellTop}
     <div class="workspace">
       <nav class="rail" id="rail"></nav>
       <section class="main"><div class="view" id="view"></div><div id="advice"></div><div id="next-step"></div><div id="bin"></div></section>
       <aside class="side" id="side"></aside>
     </div>
     <div class="drop-veil" id="veil"><div>${icon('upload')} Drop media to add it to the production</div></div>`;
+  renderHardwareStats();
 }
 
 // Live events ask for the bars several times a second. They redraw only when they change: a press on a button replaced before its release makes no click.
@@ -367,6 +382,42 @@ function draw(element, html) {
   drawnBars.set(element, html);
   element.innerHTML = html;
   return true;
+}
+
+let hardwareStats, hardwareTimer, hardwarePending = false;
+function renderHardwareStats() {
+  const bar = document.getElementById('hardware-stats');
+  if (!bar || hardwareStats === undefined) return;
+  const percent = value => Number.isFinite(value) ? `${Math.round(value)}%` : 'unavailable';
+  const memory = (used, total) => Number.isFinite(used) && total > 0
+    ? `${(used / 2**30).toFixed(1)} / ${(total / 2**30).toFixed(1)} GiB`
+    : 'unavailable';
+  const cards = hardwareStats?.gpus.map(card => {
+    const name = esc(card.name.replace(/^NVIDIA GeForce /, ''));
+    const vram = memory(card.vram_used_bytes, card.vram_total_bytes);
+    const usage = card.vram_total_bytes > 0 ? ` (${percent(100 * card.vram_used_bytes / card.vram_total_bytes)})` : '';
+    return `<div class="hardware-stat"><b>${name}</b><span>GPU ${percent(card.gpu_percent)}</span><span>VRAM ${vram}${usage}</span></div>`;
+  }).join('');
+  draw(bar, hardwareStats ? `
+    <div class="hardware-stat"><b>CPU</b> ${percent(hardwareStats.cpu_percent)}</div>
+    <div class="hardware-stat"><b>RAM</b> ${percent(hardwareStats.ram_percent)} <span>${memory(hardwareStats.ram_used_bytes, hardwareStats.ram_total_bytes)}</span></div>
+    ${cards || '<div class="hardware-stat">GPU statistics unavailable</div>'}`
+    : '<div class="hardware-stat">System statistics unavailable</div>');
+  bar.hidden = false;
+}
+
+async function pollHardwareStats() {
+  if (!active || hardwarePending) return;
+  hardwarePending = true;
+  try { hardwareStats = await api.hardwareStats(); }
+  catch { hardwareStats = null; }
+  finally {
+    hardwarePending = false;
+    if (active) {
+      renderHardwareStats();
+      hardwareTimer = setTimeout(pollHardwareStats, 3000);
+    }
+  }
 }
 
 // The pill's dot calls for a new turn for a few seconds: a later redraw of the bar (another page, a saved edit) must not play it again.
@@ -649,8 +700,9 @@ async function openHome() {
   mounted?.destroy?.(); mounted = null;
   state.pid = null; state.doc = null; inspector = director = conversation = bin = null;
   showPlace();
-  app.innerHTML = `<header class="topbar" id="topbar"></header><div class="view" id="view"></div>`;
+  app.innerHTML = `${shellTop}<div class="view" id="view"></div>`;
   renderTopbar();
+  renderHardwareStats();
   const container = document.getElementById('view');
   homeRefresh = async () => {
     try {
@@ -676,7 +728,9 @@ function updateActivity() {
   const now = tabShown && document.visibilityState === 'visible';
   if (now === active) return;
   active = now;
+  if (active) pollHardwareStats();
   if (!active) {
+    clearTimeout(hardwareTimer);
     stopEvents?.(); stopEvents = null;
     catalogStop?.(); catalogStop = null;
     actions.pausePlayback();
@@ -745,3 +799,4 @@ window.addEventListener('keydown', event => {
 });
 
 route();
+pollHardwareStats();

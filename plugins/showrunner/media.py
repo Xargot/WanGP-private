@@ -261,10 +261,18 @@ def fit_picture(path: str | Path, size: str, out_folder: str | Path) -> Path:
 
 def audio_slice(path: str | Path, start_s: float, end_s: float, out_folder: str | Path) -> Path:
     """The [start_s, end_s] excerpt of an audio file as a WAV in out_folder, cut once and reused (a shot's driving audio)."""
-    out = Path(out_folder) / f"{Path(path).stem}-{start_s:.3f}-{end_s:.3f}.wav"
+    out = Path(out_folder) / cache_key(path) / f"{Path(path).stem}-{start_s:.3f}-{end_s:.3f}.wav"
     if not out.is_file():
         out.parent.mkdir(parents=True, exist_ok=True)
-        _run([ffmpeg(), "-y", "-v", "error", "-ss", f"{start_s:.3f}", "-t", f"{end_s - start_s:.3f}", "-i", str(path), "-vn", "-c:a", "pcm_s16le", str(out)])
+        making = out.with_name(f"{uuid.uuid4().hex}.wav")
+        try:
+            _run([ffmpeg(), "-y", "-v", "error", "-ss", f"{start_s:.3f}", "-t", f"{end_s - start_s:.3f}", "-i", str(path), "-vn", "-c:a", "pcm_s16le", str(making)])
+            try:
+                making.rename(out)
+            except FileExistsError:  # another validation or render already published the same slice
+                pass
+        finally:
+            making.unlink(missing_ok=True)
     return out
 
 
@@ -283,6 +291,20 @@ def padded_audio(path: str | Path, duration_s: float, out_folder: str | Path) ->
     if not out.is_file():
         out.parent.mkdir(parents=True, exist_ok=True)
         _run([ffmpeg(), "-y", "-v", "error", "-i", str(path), "-vn", "-af", f"apad=whole_dur={duration_s:.3f}", "-c:a", "pcm_s16le", str(out)])
+    return out
+
+
+def prefixed_audio(clip: str | Path, path: str | Path, frames: int, fps: float, out_folder: str | Path) -> Path:
+    """The sound of a clip's `frames` frames (silence when it has none) followed by an audio file, as a WAV in out_folder: the driving audio of a
+    shot that continues that clip, which WanGP reads from the first frame it shares with it."""
+    duration = frames / fps
+    out = Path(out_folder) / f"{Path(clip).stem}-then-{Path(path).stem}.wav"
+    if not out.is_file():
+        out.parent.mkdir(parents=True, exist_ok=True)
+        head = ["-i", str(clip)] if probe(clip)["has_audio"] else ["-f", "lavfi", "-t", f"{duration:.6f}", "-i", "anullsrc=r=48000:cl=stereo"]
+        same = "aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo"
+        _run([ffmpeg(), "-y", "-v", "error", *head, "-i", str(path), "-filter_complex",
+              f"[0:a]atrim=end={duration:.6f},apad=whole_dur={duration:.6f},{same}[head];[1:a]{same}[rest];[head][rest]concat=n=2:v=0:a=1[out]", "-map", "[out]", "-c:a", "pcm_s16le", str(out)])
     return out
 
 
