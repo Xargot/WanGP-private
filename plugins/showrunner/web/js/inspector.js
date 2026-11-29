@@ -165,10 +165,12 @@ export function mountInspector(root) {
     const members = doc.cast.filter(member => shot.cast.includes(member.id) && member.images?.length);
     const pins = shot.cast_photo_pins || {};
     if (!members.length && !Object.keys(pins).length) return '';
-    let index = shot.continues ? 1 : 0;
+    const settings = shot.generation?.settings || {};
+    let index = Number(Boolean(shot.continues || shot.start_from || settings.image_start?.length))
+      + Number(Boolean(shot.end_on || settings.image_end?.length));
     return `<details class="details" id="i-cast-pins"${Object.keys(pins).length ? ' open' : ''}>
       <summary>${icon('image')} Reference photos</summary>
-      <p class="muted">Check the exact pictures to use. Clear all checks to return to the shot’s normal reference settings.</p>
+      <p class="muted">Check the photos this shot must use for each cast member. Clear all checks to return to the normal reference selection.</p>
       ${members.map(member => `<div class="field"><div class="label">${esc(member.name)}</div><div class="row cast-pin-options">
         ${member.images.map((path, position) => {
           const checked = pins[member.id]?.includes(path);

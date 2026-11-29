@@ -528,13 +528,14 @@ def continuation_video_length(doc: dict[str, Any], shot: dict[str, Any], entry: 
 
 
 def _can_pair_photos(entry: dict[str, Any], shot: dict[str, Any], settings: dict[str, Any], mode: str,
-                     *, doc: dict[str, Any] | None = None, allow_continues: bool = False) -> bool:
+                     *, doc: dict[str, Any] | None = None, allow_continues: bool = False, pinned: bool = False) -> bool:
     """Extra numbered photos require a stable picture order and an image-only reference budget."""
     continuing = bool(shot.get("continues"))
     if (not entry.get("reference_picture_tag") or mode != "I"
             or (continuing and (not allow_continues or "V" not in str(entry.get("frames") or "")))
-            or any(shot.get(key) for key in ("start_from", "end_on"))
-            or any(settings.get(key) for key in ("image_start", "image_end", "video_guide", "video_guide2", "video_guide3", "frames_positions"))
+            or (not pinned and (any(shot.get(key) for key in ("start_from", "end_on"))
+                               or any(settings.get(key) for key in ("image_start", "image_end", "video_guide", "video_guide2", "video_guide3"))))
+            or settings.get("frames_positions")
             or (settings.get("video_source") and not continuing)):
         return False
     from shared.api import apply_video_length_duration
@@ -582,6 +583,7 @@ def _can_pair_photos(entry: dict[str, Any], shot: dict[str, Any], settings: dict
         window_size = floor_frame_count(window, minimum, step, offset)
         if settings.get("duration_seconds") is not None:
             settings = {**settings, "video_length": f"{settings['duration_seconds']}s"}
+        settings = dict(settings)
         apply_video_length_duration(settings, {"fps": fps, "frames_minimum": minimum, "frames_steps": step, "frames_offset": offset})
         length = fit_video_length(int(settings["video_length"]), minimum, step, offset)
         return length <= window_size
@@ -638,42 +640,109 @@ def cast_reference_plan(doc: dict[str, Any], shot: dict[str, Any], entry: dict[s
     return primary
 
 
+def _reference_key(path: str) -> str:
+    return os.path.normcase(os.path.normpath(path))
+
+
 def pinned_cast_photos(doc, shot, entry, settings):
     pins = shot.get("cast_photo_pins")
     if not pins:
         return []
-    mode = settings.get("video_prompt_type", (entry or {}).get("reference_video_mode"))
+    label = (entry or {}).get("label") or (entry or {}).get("name") or "the selected template"
     if (not entry or not entry["refs"] or entry["task"] not in VIDEO_TASKS or shot.get("source_range")
-            or settings.get("model_type") not in (None, entry.get("model_type"))
-            or not _can_pair_photos(entry, shot, settings, mode, doc=doc, allow_continues=True)):
-        raise ValueError("Pinned cast photos need a compatible numbered image-reference model and one render window.")
+            or not entry.get("reference_picture_tag") or settings.get("model_type") not in (None, entry.get("model_type"))):
+        raise ValueError(f"{shot['id']}: {label} cannot use numbered pinned photos. Choose an image-reference video template.")
+    mode = str(settings.get("video_prompt_type", entry.get("reference_video_mode")) or "")
+    if any(flag in mode for flag in "FK") or settings.get("frames_positions"):
+        raise ValueError(f"{shot['id']}: pinned photos need ordinary image references. Turn off frame injection or reference-based sizing, or choose a compatible template.")
+    if not _can_pair_photos(entry, shot, settings, "I", doc=doc, allow_continues=True, pinned=True):
+        raise ValueError(f"{shot['id']}: pinned photo numbering needs one render window and one prompt. Use a supported continuation mode, shorten the shot or split it into clips.")
     members = {member["id"]: member for member in doc["cast"] if member["id"] in shot["cast"]}
     if not isinstance(pins, dict) or not set(pins) <= members.keys():
-        raise ValueError("A pinned cast member is no longer in this shot. Update its pinned photos.")
-    photos = []
+        raise ValueError(f"{shot['id']}: a pinned cast member is no longer in this shot. Restore the member or update the pins.")
+    photos, seen = [], {}
     for member_id, member in members.items():
         if member_id not in pins:
             continue
         paths = pins[member_id]
-        if not isinstance(paths, list) or not paths or any(path not in member.get("images", []) for path in paths):
+        images = member.get("images") or []
+        if not isinstance(paths, list) or not paths or any(path not in images for path in paths):
             raise ValueError(f"Update the pinned photos for {member['name']}: a selected photo is no longer on their cast card.")
-        photos.extend(CastPhoto(member, path) for path in member["images"] if path in paths)
-    if len({photo.path for photo in photos}) != len(photos):
-        raise ValueError("Each pinned photo must have one cast assignment.")
+        for path in images:
+            if path not in paths:
+                continue
+            key = _reference_key(path)
+            if key in seen:
+                if seen[key] != member_id:
+                    raise ValueError(f"{shot['id']}: the same photo is pinned to two cast members. Keep one assignment or choose a different photo.")
+                continue
+            seen[key] = member_id
+            photos.append(CastPhoto(member, path))
+
+    # A pin replaces the automatically selected or saved photos of its own cast member.
+    # Keep explicit scene references and the normal primary photo of unpinned cast.
+    saved = shot["generation"]["settings"].get("image_refs")
+    original = [saved] if isinstance(saved, str) else (saved or [])
+    owners = {}
+    for member in members.values():
+        for path in [member.get("master"), *member.get("images", []), *(look.get("master") for look in member.get("looks") or [])]:
+            if path:
+                owners.setdefault(_reference_key(path), member)
+    explicit = [CastPhoto(owners.get(_reference_key(path), {}), path) for path in original if isinstance(path, str) and path]
+    automatic = [] if explicit else cast_reference_plan(doc, shot, entry)
+    for photo in explicit + automatic:
+        key = _reference_key(photo.path)
+        if key in seen or photo.member.get("id") in pins or photo.same_as is not None:
+            continue
+        seen[key] = photo.member.get("id")
+        photos.append(photo)
+
     limit = entry.get("reference_image_limit")
     if not limit or len(photos) > limit:
-        raise ValueError(f"This model cannot use all {len(photos)} pinned photos. Choose fewer or change models.")
+        raise ValueError(f"{shot['id']}: {label} cannot use all {len(photos)} reference images with these pins "
+                         f"(model limit: {limit if limit else 'undeclared'}). Remove an extra reference or choose a compatible template.")
     return photos
 
 
-def with_cast_photo_bindings(prompt: str, photos: list[CastPhoto], entry: dict[str, Any], *, pinned=False, start_index: int = 1) -> str:
+def bind_cast_references(doc, shot, entry, settings, *, path_for=str):
+    """Apply the same ordered references and picture labels used by Board and Director."""
+    pinned = bool(shot.get("cast_photo_pins"))
+    photos = pinned_cast_photos(doc, shot, entry, settings) if pinned else (
+        [] if settings.get("image_refs") else cast_reference_plan(doc, shot, entry))
+    if not photos:
+        return []
+    settings["image_refs"] = [path_for(photo.path) for photo in photos]
+    if pinned:
+        mode = str(settings.get("video_prompt_type", entry.get("reference_video_mode")) or "")
+        settings["video_prompt_type"] = mode if "I" in mode else mode + "I"
+    if isinstance(prompt := settings.get("prompt"), str):
+        has_start = bool(shot.get("continues") or shot.get("start_from") or settings.get("image_start"))
+        has_end = bool(shot.get("end_on") or settings.get("image_end"))
+        previous = shot["generation"]["settings"].get("image_refs")
+        previous = [previous] if isinstance(previous, str) else (previous or [])
+        settings["prompt"] = with_cast_photo_bindings(prompt, photos, entry, pinned=pinned,
+                                                       start_index=1 + has_start + has_end, previous_refs=previous)
+    return photos
+
+
+def with_cast_photo_bindings(prompt: str, photos: list[CastPhoto], entry: dict[str, Any], *, pinned=False, start_index: int = 1, previous_refs=()) -> str:
     """Keep existing picture numbers and identify an appended picture as the same person."""
     tag = entry.get("reference_picture_tag")
     if not tag or not prompt:
         return prompt
     if pinned:
-        # Old picture numbers referred to another list. Keep the shot prose and establish fresh identities.
-        prompt = re.sub(re.escape(tag.format(index=0)).replace("0", r"\d+"), "the assigned reference", prompt, flags=re.I)
+        numbered = {_reference_key(photo.path): index for index, photo in enumerate(photos, start=start_index)}
+
+        def renumber(match):
+            index = int(match[1])
+            if 0 < index < start_index:
+                return match[0]  # Start/continuation and end frames keep their native positions.
+            old = index - start_index
+            path = previous_refs[old] if 0 <= old < len(previous_refs) else None
+            updated = numbered.get(_reference_key(path)) if isinstance(path, str) and path else None
+            return tag.format(index=updated) if updated is not None else "the assigned reference"
+
+        prompt = re.sub(re.escape(tag.format(index=0)).replace("0", r"(\d+)"), renumber, prompt, flags=re.I)
     bindings = [
         f"{tag.format(index=photo.same_as)} and {tag.format(index=index)} show the same person, "
         f"{photo.member.get('name') or photo.member['id']}. {tag.format(index=index)} shows their outfit and build."
@@ -681,7 +750,7 @@ def with_cast_photo_bindings(prompt: str, photos: list[CastPhoto], entry: dict[s
     ]
     if pinned:
         bindings = [f"{tag.format(index=index)} shows {photo.member.get('name') or photo.member['id']}."
-                    for index, photo in enumerate(photos, start=start_index)]
+                    for index, photo in enumerate(photos, start=start_index) if photo.member]
     if not bindings:
         return prompt
     description = " ".join(bindings)

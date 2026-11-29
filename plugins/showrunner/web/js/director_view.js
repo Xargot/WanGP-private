@@ -536,7 +536,7 @@ export function mountDirectorView(container, initialDoc) {
         <div class="dm-chips">
           ${strategies.map(s => `<span class="chip ${s.priority === 'high' ? 'warn' : ''}" title="${esc(s.message)}">${icon(s.priority === 'high' ? 'alert' : 'info')}${esc(s.situation.replace(/_/g, ' '))}</span>`).join('')}
         </div>
-        ${reusable.length ? `<div class="dm-ref-row"><span class="muted">Reuse:</span> ${reusable.map(a => `<span class="chip">${esc(a.kind)}: ${esc(a.name)}</span>`).join('')}</div>` : ''}
+        ${reusable.length ? `<div class="dm-ref-row"><span class="muted">Reuse:</span> ${reusable.map(a => `<span class="chip" title="${esc(a.path || '')}">${a.pinned ? 'Pinned' : esc(a.kind)}: ${esc(a.name)}</span>`).join('')}</div>` : ''}
         ${missing.length ? `<div class="dm-ref-row"><span class="muted">Missing:</span> ${missing.map(a => `<span class="chip warn" title="${esc(a.reason || '')}">${esc(a.kind)}: ${esc(a.name)}</span>`).join('')}</div>` : ''}
       </div>` : ''}
       <div class="dm-previs-grid">
@@ -848,10 +848,12 @@ export function mountDirectorView(container, initialDoc) {
       <div class="dm-card-head"><h3>Generation Prompt</h3><button class="btn small" id="dm-preview-prompt">Preview Prompt</button></div>
       ${preview ? `<details open><summary>Preview Diff</summary>
         <p>Saved prompt</p><pre style="white-space:pre-wrap">${esc(preview.current || '')}</pre>
-        <p>Compiled prompt</p><pre style="white-space:pre-wrap">${esc(preview.compiled || '')}</pre>
+        <p>Compiled prompt</p><pre style="white-space:pre-wrap">${esc(preview.reference_prompt || preview.compiled || '')}</pre>
+        ${preview.image_refs?.length ? `<p class="muted">Reference images in render order</p><ol>${preview.image_refs.map(path => `<li>${esc(path.split('/').pop())}</li>`).join('')}</ol>` : ''}
+        ${preview.blocking.filter(item => item.kind === 'pinned_references').map(item => `<p class="muted">${esc(item.message)}</p>`).join('')}
         ${[...preview.warnings.timing, ...preview.warnings.continuity, ...preview.warnings.capabilities].map(item => `<p class="muted">${esc(item.message)}</p>`).join('')}
         <details><summary>Model capabilities</summary><pre style="white-space:pre-wrap">${esc(JSON.stringify(preview.capabilities, null, 2))}</pre></details>
-        <button class="btn primary small" id="dm-apply-prompt" ${preview.locked || !preview.compiled ? 'disabled' : ''}>Apply Prompt</button>
+        <button class="btn primary small" id="dm-apply-prompt" ${preview.locked || !preview.compiled || preview.blocking.length ? 'disabled' : ''}>Apply Prompt</button>
       </details>` : ''}
     </div>`;
   }

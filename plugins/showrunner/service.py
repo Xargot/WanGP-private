@@ -1198,11 +1198,6 @@ class Showrunner:
                 raise model.OperationError(
                     f"Shot {shot['id']} already ends on {shot['end_on'].get('shot')}. Clear end_on or confirm replacement (replace=true) before promoting end_keyframe."
                 )
-        if shot.get("cast_photo_pins"):
-            raise model.OperationError(
-                f"Shot {shot['id']} has pinned cast photos, which cannot be combined with a start/end keyframe. Clear pinned cast photos first."
-            )
-
         catalog = self.catalog(doc)
         if catalog:
             eff_tpl = templates.render_template(doc, shot, catalog)
@@ -1227,6 +1222,13 @@ class Showrunner:
                     f"{shot['id']}'s model ({model_label}) cannot {' or '.join(words[l] for l in missing)}"
                     + (f": switch to a compatible model such as {alt}." if alt else ".")
                 )
+            if shot.get("cast_photo_pins"):
+                candidate = {**shot, "continues": has_cont}
+                pinned_settings = {**settings, target_key: paths[0], **templates.planned_length(doc, candidate, tpl_entry)}
+                try:
+                    templates.pinned_cast_photos(doc, candidate, tpl_entry, pinned_settings)
+                except ValueError as error:
+                    raise model.OperationError(str(error)) from error
             if "E" in wanted and (largest := tpl_entry.get("window_max") or tpl_entry.get("longest_frames")) and tpl_entry.get("take_frames"):
                 fps = tpl_entry["take_frames"][2]
                 if fps:

@@ -120,6 +120,105 @@ class PackageTests(unittest.TestCase):
         return SimpleNamespace(result=lambda: SimpleNamespace(success=True, generated_files=[str(path)], errors=[]),
                                cancel=lambda: None)
 
+    def add_reference_fixture(self):
+        self.entry.update(refs=True, reference_image_limit=9, reference_picture_tag="<Picture {index}>",
+                          reference_video_mode="I", reference_prompt_mode="PW")
+        for path in ("media/master.png", "media/pin.png", "media/alternate.png", "media/second.png", "media/open.png"):
+            (self.prod.folder / path).write_bytes(b"image")
+        self.prod.apply([
+            {"op": "add_cast", "fields": {"name": "Taylor", "master": "media/master.png",
+                                            "images": ["media/master.png", "media/pin.png", "media/alternate.png"]}},
+            {"op": "add_cast", "fields": {"name": "Casey", "master": "media/second.png",
+                                            "images": ["media/second.png"]}},
+        ])
+
+    def test_director_single_shot_pin_preview_staleness_and_alternate_take_guard(self):
+        self.add_reference_fixture()
+        self.prod.apply([{"op": "brief", "fields": {"plan_first": False}}, shot_edit(
+            "s3", cast=["c1"], generation={"settings": {"image_start": "media/open.png", "image_refs": ["media/master.png"]}})])
+        before = self.request("GET", "/prompt/s3")
+        self.prod.apply([shot_edit("s3", cast_photo_pins={"c1": ["media/pin.png"]})])
+        preview = self.request("GET", "/prompt/s3")
+        self.assertNotEqual(before["token"], preview["token"])
+        self.request("POST", "/prompt/s3", {"token": before["token"]}, 409)
+        self.assertEqual(preview["image_refs"], ["media/pin.png"])
+        self.assertIn("<Picture 2> shows Taylor.", preview["reference_prompt"])
+        refs = self.request("GET", "/references?shot=s3")["shots"][0]["reusable_assets"]
+        self.assertEqual([item["path"] for item in refs if item.get("pinned")], ["media/pin.png"])
+        plan = self.preview("s3")
+        self.assertEqual(plan["steps"][0]["settings"]["image_refs"], ["media/pin.png"])
+        self.assertIn("<Picture 2> shows Taylor.", plan["steps"][0]["settings"]["prompt"])
+        self.request("POST", "/prompt/s3", {"token": preview["token"]})
+        self.assertNotIn("<Picture 2>", production.shot_prompt(self.prod.snapshot()["shots"][2]))
+        self.prod.apply([{"op": "shot_previs", "shot": "s3", "slot": "end_keyframe", "path": "media/open.png"}])
+        result = self.client.post(f"/api/productions/{self.prod.id}/shots/s3/previs/promote", json={"slot": "end_keyframe"})
+        self.assertEqual(result.status_code, 200, result.text)
+        self.assertIn("<Picture 3> shows Taylor.", self.request("GET", "/prompt/s3")["reference_prompt"])
+        ctx = SimpleNamespace(outputs_dir=self.prod.folder / "media", virtualize=lambda path: "@outputs/" + Path(path).name)
+        refs = self.toolbox.director_references(ctx, self.prod.id, "s3")["shots"][0]["reusable_assets"]
+        self.assertEqual([item["path"] for item in refs if item.get("pinned")], ["@outputs/pin.png"])
+        with patch.object(self.service, "add_take") as add_take, self.assertRaisesRegex(ValueError, "has pinned reference photos"):
+            self.toolbox.record_take(ctx, self.prod.id, "s3", media="an-unverified-take.mp4")
+        add_take.assert_not_called()
+        self.host.submit_generation.assert_not_called()
+
+    def test_pins_persist_and_match_board_and_full_package_payloads(self):
+        self.add_reference_fixture()
+        self.mock_media()
+        self.prod.apply([
+            shot_edit("s2", cast=["c1"], cast_photo_pins={"c1": ["media/pin.png"]}),
+            shot_edit("s3", cast=["c1", "c2"], cast_photo_pins={"c1": ["media/alternate.png"]},
+                      generation={"settings": {"image_start": "media/open.png",
+                                                "image_refs": ["media/master.png", "media/second.png"]}}),
+        ])
+        reopened = ProductionStore(self.service.store.root).get(self.prod.id)
+        self.assertEqual(reopened.snapshot()["shots"][2]["cast_photo_pins"], {"c1": ["media/alternate.png"]})
+        original_settings = reopened.snapshot()["shots"][2]["generation"]["settings"]
+        url = f"/api/productions/{self.prod.id}/render"
+        for i in range(2):
+            response = self.client.post(url, json={"shots": ["s3"]})
+            self.assertEqual(response.status_code, 200, response.text)
+            deadline = time.monotonic() + 4
+            while self.service._renders and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertFalse(self.service._renders)
+            self.assertEqual(self.host.submit_generation.call_count, i + 1)
+            payload = self.host.submit_generation.call_args.args[0]
+            self.assertEqual([Path(path).name for path in payload["image_refs"]], ["alternate.png", "second.png"])
+            self.assertIn("<Picture 2> shows Taylor. <Picture 3> shows Casey.", payload["prompt"])
+            self.assertEqual(self.prod.snapshot()["shots"][2]["generation"]["settings"].get("image_refs"), original_settings["image_refs"])
+
+        preview = self.request("GET", "/package/preview")
+        self.assertEqual([step["id"] for step in preview["steps"]], ["s2:1", "s2:2", "s3:1"])
+        self.assertEqual([step["settings"]["image_refs"] for step in preview["steps"]],
+                         [["media/pin.png"], ["media/pin.png"], ["media/alternate.png", "media/second.png"]])
+        self.approve(preview)
+        token = preview["id"]
+        for step in preview["steps"]:
+            self.request("POST", "/package/run", {"token": token})
+            saved = self.wait()
+            clip = saved["clips"][step["id"]]
+            self.assertEqual(clip["status"], "review", saved)
+            sent = self.host.submit_generation.call_args.args[0]
+            self.assertEqual(sent, self.host.validate_package_generation.call_args.args[0])
+            self.assertEqual([Path(path).name for path in sent["image_refs"]],
+                             [Path(path).name for path in step["settings"]["image_refs"]])
+            self.assertEqual(sent["prompt"], step["settings"]["prompt"])
+            self.request("POST", "/package/review", {"token": token, "step": step["id"], "accept": True})
+        self.assertEqual(self.wait()["state"], "complete")
+
+    def test_package_pin_limits_and_missing_media_fail_before_approval(self):
+        self.add_reference_fixture()
+        self.prod.apply([shot_edit("s3", cast=["c1"], cast_photo_pins={"c1": ["media/pin.png", "media/alternate.png"]})])
+        self.entry["reference_image_limit"] = 1
+        result = self.request("GET", "/package/preview?shots=s3", expected=400)
+        self.assertIn("model limit: 1", result["detail"])
+        self.entry["reference_image_limit"] = 9
+        (self.prod.folder / "media" / "alternate.png").unlink()
+        result = self.request("GET", "/package/preview?shots=s3", expected=400)
+        self.assertIn("alternate.png", result["detail"])
+        self.host.submit_generation.assert_not_called()
+
     def test_prompt_preview_does_not_edit_and_requires_current_token(self):
         self.prod.apply([shot_edit("s2", generation={"settings": {"prompt": "A manual prompt."}})])
         preview = self.request("GET", "/prompt/s2")

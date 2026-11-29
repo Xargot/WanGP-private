@@ -595,8 +595,17 @@ def recommend_references(
             member = cast_by_id.get(cid)
             if not member:
                 continue
+            selected = shot.get("cast_photo_pins")
+            pins = selected.get(cid) if isinstance(selected, dict) else None
             ref_path = member.get("master") or (member.get("images") or [None])[0]
-            if ref_path:
+            if isinstance(pins, list) and pins:
+                for path in dict.fromkeys(path for path in pins if isinstance(path, str)):
+                    item = {"kind": "cast", "id": cid, "name": member.get("name") or cid, "path": path, "pinned": True}
+                    if path in member.get("images", []):
+                        reusable.append(item)
+                    else:
+                        missing.append({**item, "reason": "Pinned photo is no longer on the cast card."})
+            elif ref_path:
                 reusable.append({"kind": "cast", "id": cid, "name": member.get("name") or cid, "path": ref_path})
             else:
                 missing.append({"kind": "cast", "id": cid, "name": member.get("name") or cid, "reason": "No master or reference image yet."})

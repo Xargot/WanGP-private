@@ -273,6 +273,9 @@ class ShowrunnerToolbox:
         for shot in doc.get("shots", []):
             shot.pop("source_poster", None)
             media((shot.get("generation") or {}).get("settings") or {})
+            if isinstance(pins := shot.get("cast_photo_pins"), dict):
+                shot["cast_photo_pins"] = {cid: [resolve(path) for path in paths] if isinstance(paths, list) else paths
+                                           for cid, paths in pins.items()}
             for painted in shot.get("painted_frames") or []:
                 painted.update(path=resolve(painted["path"]), source=resolve(painted["source"]))
             for line in shot.get("dialogue") or []:  # a line's audio while it is in its speaker's current voice
@@ -325,18 +328,16 @@ class ShowrunnerToolbox:
         else:
             settings.update(templates.planned_length(doc, shot, entry))
         templates.check_song_render_length(doc, shot, entry, settings, shared_frames=shared)
-        pinned = templates.pinned_cast_photos(doc, shot, entry, settings)
         has_start_anchor = bool(settings.get("image_start") or shot.get("start_from"))
         has_end_anchor = bool(settings.get("image_end") or shot.get("end_on"))
-        photos = pinned or ([] if settings.get("image_refs") else templates.cast_reference_plan(doc, shot, entry))
-        if photos:
-            settings["image_refs"] = [ctx.virtualize(str(target.resolve(photo.path))) for photo in photos]
-            if isinstance(prompt := settings.get("prompt"), str):
-                anchor_offset = (1 if (shot.get("continues") or has_start_anchor) else 0) + (1 if has_end_anchor else 0)
-                settings["prompt"] = templates.with_cast_photo_bindings(
-                    prompt, photos, entry, pinned=bool(pinned), start_index=1 + anchor_offset
-                )
-        elif (entry is not None and entry["task"] in templates.VIDEO_TASKS and (has_start_anchor or has_end_anchor)
+        def reference_path(path):
+            source = target.resolve(path)
+            if shot.get("cast_photo_pins") and not source.is_file():
+                raise ValueError(f"{shot['id']}: reference photo is missing: {path}. Restore the file or update the shot's references.")
+            return ctx.virtualize(str(source))
+
+        photos = templates.bind_cast_references(doc, shot, entry, settings, path_for=reference_path)
+        if (not photos and entry is not None and entry["task"] in templates.VIDEO_TASKS and (has_start_anchor or has_end_anchor)
               and not settings.get("image_refs") and not entry.get("requires_image_refs")):
             base_vpt = str(settings.get("video_prompt_type", entry.get("reference_video_mode")) or "")
             if any(flag in base_vpt for flag in "IKF"):
@@ -767,15 +768,30 @@ class ShowrunnerToolbox:
         out what such models are trained on (which reference to keep, the lip sync they are asked for)."""
         doc = target.snapshot()
         catalog = self._catalog(doc)
-        names, pictures = [], {}
+        names, pictures, reference_errors = [], {}, {}
         for shot in doc["shots"]:
             if shot["id"] not in shot_ids or (entry := templates.shot_entry(doc, shot, catalog)) is None:
                 continue
             names.append(templates.entry_name(entry))
-            if photos := templates.cast_reference_plan(doc, shot, entry):
-                pictures[shot["id"]] = [photo.member["name"] + (f" ({photo.purpose})" if photo.purpose else "") for photo in photos]
+            if shot.get("cast_photo_pins"):
+                settings = {**shot["generation"]["settings"], **templates.planned_length(doc, shot, entry)}
+                try:
+                    photos = templates.pinned_cast_photos(doc, shot, entry, settings)
+                except ValueError as error:
+                    reference_errors[shot["id"]] = str(error)
+                    continue
+            else:
+                photos = templates.cast_reference_plan(doc, shot, entry)
+            if photos:
+                pictures[shot["id"]] = [(photo.member.get("name") or Path(photo.path).name)
+                                         + (f" ({photo.purpose})" if photo.purpose else "") for photo in photos]
         guides = self._guides(catalog, names)
-        return {"prompt_guides": guides, **({"reference_pictures": pictures, "reference_pictures_note": PICTURE_ORDER} if pictures else {})} if guides else {}
+        result = {"prompt_guides": guides} if guides else {}
+        if pictures and guides:
+            result.update(reference_pictures=pictures, reference_pictures_note=PICTURE_ORDER)
+        if reference_errors:
+            result["reference_errors"] = reference_errors
+        return result
 
     def _guides(self, catalog: list[dict[str, Any]], names: list[str]) -> dict[str, str]:
         """{template: its model's prompt format} for these templates, those whose model has one."""
@@ -1322,8 +1338,11 @@ class ShowrunnerToolbox:
         self._block_during_rewrite_prompt(ctx, target)
         self._only_the_fix(ctx, target, [shot])
         self._require_shoot(ctx, target)
-        if model.find(target.snapshot()["shots"], shot, "shot")["locked"]:
+        current = model.find(target.snapshot()["shots"], shot, "shot")
+        if current["locked"]:
             raise ValueError(f"Shot {shot} is locked by the user: leave it as it is.")
+        if current.get("cast_photo_pins"):
+            raise ValueError(f"{shot} has pinned reference photos. Use Showrunner render or the approved package so it can verify those inputs.")
         if card:
             picture = card.get("picture")
             if picture and not any(item["id"] == picture for item in target.snapshot()["shots"]):

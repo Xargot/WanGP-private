@@ -38,7 +38,20 @@ class ProductionPackages:
 
     def _prompt(self, target, doc, shot_id):
         shot = model.find(doc["shots"], shot_id, "shot")
-        return plan.prompt_preview(doc, shot, self.showrunner.catalog(doc))
+        catalog = self.showrunner.catalog(doc)
+        preview = plan.prompt_preview(doc, shot, catalog)
+        if preview["compiled"] and shot.get("cast_photo_pins"):
+            entry = templates.shot_entry(doc, shot, catalog)
+            settings = {**shot["generation"]["settings"], **templates.planned_length(doc, shot, entry), "prompt": preview["compiled"]}
+            try:
+                templates.bind_cast_references(doc, shot, entry, settings)
+                if missing := [path for path in settings["image_refs"] if not self._asset_key(target, path)]:
+                    raise ValueError("Restore the required reference photos: " + ", ".join(missing))
+            except ValueError as error:
+                preview["blocking"].append({"kind": "pinned_references", "message": str(error)})
+            else:
+                preview.update(reference_prompt=settings["prompt"], image_refs=settings["image_refs"])
+        return preview
 
     def prompt(self, production, shot):
         target = self.showrunner.store.get(production)
@@ -47,8 +60,10 @@ class ProductionPackages:
     def prompt_op(self, preview, token=None):
         if token is not None and preview["token"] != token:
             raise model.OperationError("The prompt preview is stale. Preview it again.")
-        if preview["locked"] or not preview["compiled"] or preview["blocking"]:
-            raise model.OperationError("Unlock the shot and resolve any timing conflicts before applying its prompt.")
+        if preview["blocking"]:
+            raise model.OperationError(preview["blocking"][0]["message"])
+        if preview["locked"] or not preview["compiled"]:
+            raise model.OperationError("Unlock the shot and supply direction before applying its prompt.")
         return {"op": "director_apply_prompt", "shot": preview["shot"], "source": preview["source"],
                 "previous": preview["current"], "prompt": preview["compiled"]}
 
@@ -80,6 +95,7 @@ class ProductionPackages:
                 guide = settings.get("audio_guide")
                 if not guide or model.is_stale_song_guide(doc, guide, resolve=target.resolve):
                     settings["audio_guide"] = song
+            photos = templates.bind_cast_references(doc, shot, entry, settings)
             expanded = expand(settings, None) if expand else settings
             bound, _ = self.showrunner.with_cast_loras(doc, shot, entry, expanded)
             plan.check_fps(step["id"], bound, step["fps"])
@@ -87,8 +103,6 @@ class ProductionPackages:
                 bound.pop("duration_seconds", None)
             if not shot.get("continues") and "video_source" not in settings:
                 bound.pop("video_source", None)
-            photos = templates.pinned_cast_photos(doc, shot, entry, settings) or (
-                [] if settings.get("image_refs") else templates.cast_reference_plan(doc, shot, entry))
             step["cast_references"] = [photo.path for photo in photos]
             has_start = bool(settings.get("image_start") or shot.get("start_from"))
             has_end = bool(settings.get("image_end") or shot.get("end_on"))
@@ -392,6 +406,10 @@ class ProductionPackages:
                 saved = shot["generation"]["settings"][role]
                 shot["generation"]["settings"][role] = [str(frame) if path == key else path for path in saved] if isinstance(saved, list) else str(frame)
         prepared, _ = toolbox._generation_with_loras(ctx, clip_target, shot)
+        if shot.get("cast_photo_pins"):
+            expected = [ctx.virtualize(str(target.resolve(path))) for path in step["cast_references"]]
+            if prepared.get("image_refs") != expected:
+                raise model.OperationError(f"{step['id']}: prepared references differ from the approved package. Preview and approve it again.")
         cue = toolbox._slice_song(ctx, clip_target, projected, shot, prepared)
         if not cue and shot.get("audio_part") and prepared.get("audio_guide"):
             start, end = shot["audio_part"]

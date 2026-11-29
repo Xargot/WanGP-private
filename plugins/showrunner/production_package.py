@@ -43,7 +43,7 @@ def prompt_inputs(doc, shot):
         "cast": [member for member in doc["cast"] if member["id"] in cast_ids],
         "shot": {key: shot.get(key) for key in (
             "title", "intent", "camera", "notes", "dialogue", "duration_s", "start_state", "end_state",
-            "start_from", "end_on", "continues", "previs", "audio_slice", *director_mode.TRACK_KEYS,
+            "start_from", "end_on", "continues", "previs", "audio_slice", "cast_photo_pins", *director_mode.TRACK_KEYS,
         )},
     }
 

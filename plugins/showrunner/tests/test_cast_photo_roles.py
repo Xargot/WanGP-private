@@ -39,7 +39,14 @@ class CastPhotoTests(unittest.TestCase):
                       "reference_picture_tag": "<Picture {index}>", "reference_video_mode": "I", "reference_prompt_mode": "PW",
                       "take_frames": [124, 17, 24], "longest_frames": 362, "reference_frame_offset": 5}
         self.ctx = SimpleNamespace(virtualize=lambda path: path)
-        self.target = SimpleNamespace(snapshot=lambda: self.doc, resolve=lambda path: Path(path))
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        folder = Path(temp.name)
+        (folder / "media").mkdir()
+        for member in self.doc["cast"]:
+            for path in member["images"]:
+                (folder / path).write_bytes(b"image")
+        self.target = SimpleNamespace(snapshot=lambda: self.doc, resolve=lambda path: folder / path if path else None)
         self.tool = ShowrunnerToolbox(SimpleNamespace(shot_size=lambda *args, **kwargs: "832x480", catalog=lambda doc: [self.entry]))
 
     def settings(self):
@@ -111,6 +118,47 @@ class CastPhotoTests(unittest.TestCase):
         self.assertNotIn("Ari appears in <Picture 2>", prompt)
         self.assertEqual(len(split_prompt_units(prompt, "PW")), 1)
 
+    def test_anchors_mixed_references_and_duplicates_use_native_picture_order(self):
+        self.entry.update(frames="SEV", overlap=18, window_max=736)
+        self.shot["cast_photo_pins"] = {"c1": ["media/front.jpg", "media/front.jpg"]}
+        saved = self.shot["generation"]["settings"]
+        saved.update(image_start="media/opening.png", image_end="media/closing.png", video_prompt_type="",
+                     image_refs=["media/ari.jpg", "media/ari.jpg", "media/body.jpg"],
+                     prompt="Open on <Picture 1>. End on <Picture 2>. <Picture 3> is waiting.")
+        expected = ["front.jpg", "ari.jpg"]
+        first = self.settings()
+        self.assertEqual([Path(path).name for path in first["image_refs"]], expected)
+        self.assertEqual(first["image_prompt_type"], "SE")
+        self.assertEqual(first["video_prompt_type"], "I")
+        installed = Path(__file__).resolve().parents[3] / "defaults" / "minimax_h3_ref2va_pruned_ptd_refasymopd.json"
+        defaults = json.loads(installed.read_text(encoding="utf-8"))
+        model_def = h3_handler.query_model_def("minimax_h3_ref2va_pruned", defaults["model"])
+        session = SimpleNamespace(get_model_def=lambda _: model_def, get_default_settings=lambda _: dict(defaults))
+        _validate_generation_media(session, {**first, "model_type": "minimax_h3_ref2va_pruned_ptd_refasymopd"},
+                                   "minimax_h3_ref2va_pruned_ptd_refasymopd", "settings")
+        self.assertIn("Open on <Picture 1>. End on <Picture 2>. <Picture 4> is waiting.", first["prompt"])
+        self.assertIn("<Picture 3> shows Bob. <Picture 4> shows Ari.", first["prompt"])
+        windows = [{"overlap_frames": 0, "frame_num": 124, "discard_last_frames": 0, "trim_last_frames": 0}]
+        context = window_contexts(windows, first["image_start"], first["image_end"], first["image_refs"],
+                                  fps=24, window_size=362, picture_labels=True)[0]
+        self.assertEqual([Path(path).name for path in context.images], ["opening.png", "closing.png", *expected])
+        self.assertEqual([label.split(":")[0] for label in context.labels],
+                         ["<Picture 1>", "<Picture 2>", "<Picture 3>", "<Picture 4>"])
+        self.assertEqual(self.settings(), first)
+        self.assertEqual(saved["image_refs"], ["media/ari.jpg", "media/ari.jpg", "media/body.jpg"])
+
+    def test_pins_keep_automatic_unpinned_cast_and_report_invalid_duplicate_or_missing(self):
+        self.shot["cast_photo_pins"] = {"c1": ["media/body.jpg"]}
+        self.assertEqual(self.names(), ["body.jpg", "ari.jpg"])
+        self.doc["cast"][1]["images"].append("media/body.jpg")
+        self.shot["cast_photo_pins"]["c2"] = ["media/body.jpg"]
+        with self.assertRaisesRegex(ValueError, "same photo is pinned to two"):
+            self.settings()
+        self.shot["cast_photo_pins"].pop("c2")
+        self.target.resolve("media/body.jpg").unlink()
+        with self.assertRaisesRegex(ValueError, "reference photo is missing: media/body.jpg"):
+            self.settings()
+
     def test_pins_fail_clearly_if_wrong_owner_or_above_model_limit(self):
         self.shot["cast_photo_pins"] = {"c1": ["media/ari.jpg"]}
         with self.assertRaisesRegex(ValueError, "no longer on their cast card"):
@@ -169,7 +217,6 @@ class CastPhotoTests(unittest.TestCase):
         self.shot["continues"] = True
         self.doc["shots"] = [first, self.shot]
         self.target.folder = Path(".")
-        self.target.resolve = lambda path: Path(path) if path else None
         self.target.apply = Mock()
         self.ctx.resolve = Path
         self.ctx.progress = Mock()
