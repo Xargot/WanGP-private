@@ -232,13 +232,23 @@ def validation_failure(action, definition, arguments, errors):
         measured = [name for name in names if name not in properties and name.removesuffix("_seconds") in ("black_ranges", "cut_times", "quiet_ranges", "sound_ends")]
         return (f" Did you mean {', '.join(close)}?" if close else "") + (f" {', '.join(measured)}: measured and returned in the result whenever present, not requested: drop {'them' if len(measured) > 1 else 'it'}." if measured else "")
     root = {item.validator for item in errors if not item.absolute_path}
+    missing = [name for name in definition["parameters"].get("required", []) if name not in arguments] if isinstance(arguments, dict) else []
+    nested_notes = []
+    if "required" in root and isinstance(arguments, dict) and missing:
+        for container, value in arguments.items():
+            if container in properties and isinstance(value, dict):
+                found_missing = [name for name in missing if name in value]
+                if found_missing:
+                    found_all = found_missing + [name for name in properties if name != container and name not in arguments and name not in missing and name in value]
+                    names = ", ".join(found_all)
+                    nested_notes.append(f"Found {names} inside {container}: pass {names} at the top level of arguments beside {container}, not inside {container}.")
+    nested_hint = f" {' '.join(nested_notes)}" if nested_notes else ""
     if {"required", "additionalProperties"} <= root and isinstance(arguments, dict):  # a guessed call: report every top-level mistake at once
-        missing = [name for name in definition["parameters"].get("required", []) if name not in arguments]
         unknown = [name for name in arguments if name not in properties]
         note = ('For several frames: media_inputs=[{"media_id": "visual:VIDEO", "time_s": 3}, ...], or inspect_video for a range.' if action == "inspect_media" and any("time" in name or "frame" in name or "second" in name for name in unknown)
                 else "inspect_audio answers no question: for spoken words use transcribe_media." if action == "inspect_audio" and "question" in unknown else "")
         hint = f"Call structure: {json.dumps(definition['example'], ensure_ascii=False)}" if "example" in definition else f"To read the contract, repeat this call with action={action!r} and arguments=null."
-        raise ValueError(f"arguments: missing {', '.join(missing)}; not allowed: {', '.join(unknown)}.{unknown_hints(unknown)} {note} Allowed arguments: {', '.join(properties)}. Nothing was executed. {hint}".replace("  ", " "))
+        raise ValueError(f"arguments: missing {', '.join(missing)}; not allowed: {', '.join(unknown)}.{unknown_hints(unknown)}{nested_hint} {note} Allowed arguments: {', '.join(properties)}. Nothing was executed. {hint}".replace("  ", " "))
     if action == "inspect_media" and error.validator == "oneOf":
         raise ValueError("inspect_media requires exactly one of media_id (one visual), media_ids (a list), or media_inputs (selected frames), inside arguments alongside question."
                          " To read its contract instead, pass arguments=null (the entire object, not null values inside it).")
@@ -268,11 +278,16 @@ def validation_failure(action, definition, arguments, errors):
     expected = f"Allowed arguments: {', '.join(definition['parameters']['properties'])}." if error.validator == "additionalProperties" else f"Required arguments: {required}."
     if error.validator == "additionalProperties" and isinstance(error.instance, dict) and not error.absolute_path:
         expected += unknown_hints(error.instance)
-    if error.validator == "required" and not error.absolute_path and "example" not in definition:  # an agent reading a contract often sends what it knows, not null: the call answers with it
-        raise ValueError(f"{path}: {error.message}. Nothing was executed. The contract of {action}: {json.dumps(action_contract(definition), ensure_ascii=False)}")
+    if "required" in root and missing:
+        summary = f"missing required argument{'s' if len(missing) != 1 else ''}: {', '.join(missing)}" if len(missing) > 1 or nested_notes or error.absolute_path else error.message
+        detail = f"; {path}: {error.message}" if error.absolute_path else ""
+        extra_allowed = f" Allowed arguments: {', '.join(properties)}." if nested_notes else ""
+        if "example" not in definition:  # an agent reading a contract often sends what it knows, not null: the call answers with it
+            raise ValueError(f"arguments: {summary}{detail}.{nested_hint} Nothing was executed. The contract of {action}: {json.dumps(action_contract(definition), ensure_ascii=False)}")
+        raise ValueError(f"arguments: {summary}{detail}.{nested_hint} {expected}{extra_allowed} Nothing was executed. Call structure: {json.dumps(definition['example'], ensure_ascii=False)}")
     if "example" in definition:
-        raise ValueError(f"{path}: {error.message}. {expected} Call structure: {json.dumps(definition['example'], ensure_ascii=False)}")
-    raise ValueError(f"{path}: {error.message}. {expected} To read the contract, repeat this call with action={action!r} and arguments=null (the entire object, not a nested value).")
+        raise ValueError(f"{path}: {error.message}. {expected} Nothing was executed. Call structure: {json.dumps(definition['example'], ensure_ascii=False)}")
+    raise ValueError(f"{path}: {error.message}. {expected} Nothing was executed. To read the contract, repeat this call with action={action!r} and arguments=null (the entire object, not a nested value).")
 
 
 def invocation(actions, action, arguments, *, signatures=False, seen=None):

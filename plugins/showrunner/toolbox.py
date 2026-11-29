@@ -35,7 +35,8 @@ GUIDE = """Follow the supplied Showrunner task guidance. For missing workflow de
 - Locked shots and cast members are the user's, and the user's verdicts override yours.
 - Choose templates as `template_advice` says (the cast's pictures as references, never as image_start) and fix the `warnings` returned.
 - A shot's settings hold only what the shot changes (prompt, media): its template brings the model, LoRAs and steps, the brief the resolution, its duration_s the length. `plan` validates them and returns what they will render at.
-- Paths are given as you can use them in settings."""
+- Paths are given as you can use them in settings.
+- Director Mode: use `director_context` for scoped reads, `director_bible` (batch via `items=[...]`), `director_scene` (batch via `scenes=[...]`), and `director_beats` (batch via `shots=[...]`, passing only changed tracks so approved fields stay intact) to edit structured plans in a few calls, `director_references` to check reference strategy, `director_storyboard` only when explicitly asked to generate/attach storyboard or keyframe previs images, and `director_validate` once at the end. Always put `production` at the top level of `arguments`. When an action returns `staged: true`, tell the user to review and accept/reject it in Director > Proposals."""
 FULL_DOCUMENT_CHARACTERS = 28000  # what Deepy can read of one call
 SHOT_ROLES = ("cast_shots", "shots_without_cast", "cast_shots_lip_synced", "lip_synced_without_cast", "people_edits", "scene_edits", "pages", "pages_with_cast")  # template_advice's templates for shots
 # How plan and add_shots name what render sends with each shot, beside the prompt format of its model.
@@ -128,6 +129,27 @@ class ShowrunnerToolbox:
         plugin.register_deepy_action(self.check_take, uses_gpu=False, listed=False, summary="A remake: measure a take against its source: cuts moved, dropped or added, black bands at its edges.")
         plugin.register_deepy_action(self.log, uses_gpu=False, summary="Add a short line to the director's log the user reads.")
         plugin.register_deepy_action(self.status, uses_gpu=False, summary="Shots by status, takes waiting for a verdict, the latest deliverable (nothing renders in the background: render returns when done).")
+        plugin.register_deepy_action(self.director_prompt, uses_gpu=False,
+                                     summary="Preview a compiled shot prompt or stage it for user approval.")
+        plugin.register_deepy_action(self.director_package, uses_gpu=False,
+                                     summary="Read the user-approved production package and the next eligible step ID.")
+        plugin.register_deepy_action(self.director_package_step, uses_gpu=True,
+                                     summary="Execute the next step of a user-started approved production package. Never reconstruct settings.")
+        plugin.register_deepy_action(self.director_context, uses_gpu=False, summary="Read scoped Director Mode context (bible slice, scene, shot, beat, neighbor states, and validation warnings) without dumping the full document.")
+        plugin.register_deepy_action(self.director_bible, uses_gpu=False,
+                                     example={"production": "<production_id>", "domain": "continuity_rules", "items": [{"subject_id": "c1", "field": "wardrobe", "expected_value": "red_shirt", "rule": "Keeps red shirt"}]},
+                                     summary="Create, update, or remove Production Bible entries (`environments`, `props`, `continuity_rules`); batch multiple entries in one call with `items=[...]` (autonomy-gated).")
+        plugin.register_deepy_action(self.director_scene, uses_gpu=False,
+                                     example={"production": "<production_id>", "scenes": [{"title": "Club Stage", "environment_id": "e1", "shot_ids": ["s1", "s2"]}]},
+                                     summary="Create, update, or remove Scenes and assign shots; batch multiple scenes in one call with `scenes=[...]` (autonomy-gated).")
+        plugin.register_deepy_action(self.director_beats, uses_gpu=False,
+                                     example={"production": "<production_id>", "shots": [{"shot": "s1", "actions": [{"start_s": 0, "end_s": 2, "subject": "c1", "action": "rap", "repetition": "continuous"}], "camera_track": [{"start_s": 0, "end_s": 4, "framing": "medium", "movement": "static"}]}]},
+                                     summary="Update timecoded tracks (`actions`, `camera_track`, `expression_track`, `audio_track`), start/end continuity states, or `clip_plan` on one shot (`shot`) or a batch (`shots=[...]`), preserving untouched approved tracks (autonomy-gated).")
+        plugin.register_deepy_action(self.director_validate, uses_gpu=False, summary="Run deterministic timing, continuity, and read-only backend capability validation on the Director Mode plan without launching any render.")
+        plugin.register_deepy_action(self.director_references, uses_gpu=False, summary="Run the deterministic Reference Strategy Advisor across the production or one shot (reusable assets, missing references, recommended storyboard/keyframe slots; zero GPU).")
+        plugin.register_deepy_action(self.director_storyboard, paths={"image": "read"}, uses_gpu=True,
+                                     example={"production": "<production_id>", "shot": "s1", "slot": "storyboard", "prompt": "Rough cinematic storyboard frame, medium shot of Maya raising her mic under neon club lights."},
+                                     summary="On demand, generate (or attach via `image`) a rough storyboard or start/end keyframe image for one shot's `previs` slot (autonomy-gated; never alters shot takes or render settings).")
 
     # Helpers ----------------------------------------------------------------------------------------------------------------------
     def _own(self, ctx):
@@ -136,7 +158,7 @@ class ShowrunnerToolbox:
         folder = Path(ctx.outputs_dir).resolve()
         return self.store.get(folder.parent.name) if folder.name == "media" and folder.parent.parent == self.store.root.resolve() else None
 
-    def _production(self, ctx, production: str, read: bool = False):
+    def _production(self, ctx, production: str, read: bool = False, *, allow_in_package: bool = False):
         """The production an action works on. A director changes only its own production, and reads another one only when its brief lets it
         (read_other_productions, on by default); it is never told which others exist unless it may read them."""
         own = self._own(ctx)
@@ -147,31 +169,54 @@ class ShowrunnerToolbox:
             if production not in self.store.ids():
                 raise ValueError(f"No production has the id {production!r}: `list_productions` lists them.")
         try:
-            return self.store.get(production)
+            target = self.store.get(production)
         except KeyError as error:
             raise ValueError(f"{error.args[0]} Known productions: {', '.join(self.store.ids()[:12]) or 'none'}.") from None
+        if not read and not allow_in_package and own is target:
+            director = target.snapshot()["director"]
+            if director.get("task") == "package" and director.get("state") in ("queued", "running", "pausing"):
+                raise ValueError("The approved package uses only director_package and director_package_step. End the task before editing or rendering other work.")
+        return target
 
-    def _fixing(self, ctx, target) -> list[str] | None:
-        """The shots the user named for the director's fix or shoot, none in a review, None in any other task."""
-        director = target.snapshot()["director"]
+    @staticmethod
+    def _director_scene_scope(director: dict[str, Any]) -> str | None:
+        scope = director.get("scope")
+        if director.get("task") == "message" and isinstance(scope, dict) and scope.get("level") == "scene":
+            return scope.get("scene_id")
+        return None
+
+    def _fixing(self, ctx, target, *, doc=None) -> list[str] | None:
+        """The shots covered by the director's active task, or None when the task is unscoped."""
+        doc = target.snapshot() if doc is None else doc
+        director = doc["director"]
         if self._own(ctx) is None or director.get("state") not in ("queued", "running", "pausing"):
             return None
         named = director.get("shots") or []
+        if scene := self._director_scene_scope(director):
+            return [shot["id"] for shot in doc["shots"] if shot.get("scene_id") == scene and (not named or shot["id"] in named)]
         if director.get("task") == "message" and named:
             return named
-        return {"reshoot": named, "shoot": named or None, "review": []}.get(director.get("task"))
+        return {"reshoot": named, "rewrite_prompt": named, "shoot": named or None, "review": []}.get(director.get("task"))
 
-    def _only_the_fix(self, ctx, target, shots=(), what: str = "") -> None:
+    def _only_the_fix(self, ctx, target, shots=(), what: str = "", *, scene_id: str | None = None, doc=None) -> None:
         """The user named shots to fix: in that task the director changes nothing else, because rounds that spread beyond what was asked made films worse than their first version. A global
         change stays possible, in a task of its own: the user asks for it in the chat, or lets the fix change other things, or says yes when the director explains that the fault needs it."""
-        allowed = self._fixing(ctx, target)
+        doc = target.snapshot() if doc is None else doc
+        director = doc["director"]
+        if self._own(ctx) is target and director.get("task") == "package" and director.get("state") in ("queued", "running", "pausing"):
+            raise ValueError("The approved package uses only director_package and director_package_step. End the task before editing or rendering other work.")
+        allowed = self._fixing(ctx, target, doc=doc)
         if allowed is None:
             return
+        scene = self._director_scene_scope(director)
+        if scene and scene_id is not None:
+            what = "" if scene_id == scene else f"scene {scene_id}"
         outside = what or ", ".join(shot for shot in shots if shot not in allowed)
-        if outside and target.snapshot()["director"]["task"] == "review":
+        if outside and director["task"] == "review":
             raise ValueError("A review changes nothing: end your turn saying what you would change, and the user decides.")
         if outside:
-            raise ValueError(f"You are working on {', '.join(allowed)} at the user's request and everything else stays as it is, so {outside} cannot change in this task. If the fault really needs it, "
+            focus = f"scene {scene}" if scene else ", ".join(allowed)
+            raise ValueError(f"You are working on {focus} at the user's request and everything else stays as it is, so {outside} cannot change in this task. If the fault really needs it, "
                              "end your turn saying what you would change and what it costs: the user's answer starts a task that can do it.")
 
     @staticmethod
@@ -213,7 +258,7 @@ class ShowrunnerToolbox:
     def _usable(ctx, production, doc: dict[str, Any]) -> dict[str, Any]:
         """The document with every media path as the caller names it (an @alias such as @outputs/uploads/song.wav), never a full path."""
         doc = copy.deepcopy(doc)
-        resolve = lambda path: ctx.virtualize(str(production.resolve(path))) if path else path
+        resolve = lambda path: ctx.virtualize(str(production.resolve(path))) if isinstance(path, (str, Path)) and path else path
         brief = doc["brief"]
         brief["song"] = resolve(brief.get("song"))
         brief["source"] = resolve(brief.get("source"))
@@ -245,25 +290,57 @@ class ShowrunnerToolbox:
             item.pop("poster", None), item.pop("strip", None)
         for item in doc["edit"].get("audio_tracks", []) + doc["edit"].get("subtitles", []) + doc["edit"].get("overlays", []):
             item["path"] = resolve(item.get("path"))
+        bible = doc.get("bible") or {}
+        for domain in ("environments", "props"):
+            for entry in bible.get(domain) or []:
+                if isinstance(entry, dict) and isinstance(entry.get("references"), list):
+                    entry["references"] = [resolve(path) for path in entry["references"]]
+        for shot in doc.get("shots", []):
+            previs = shot.get("previs")
+            if isinstance(previs, dict):
+                for slot in ("storyboard", "start_keyframe", "end_keyframe"):
+                    entry = previs.get(slot)
+                    if isinstance(entry, dict) and entry.get("path"):
+                        entry["path"] = resolve(entry["path"])
         return doc
 
     def _generation(self, ctx, target, shot: dict[str, Any], final: bool = False) -> dict[str, Any]:
         """A shot's settings as render sends them: the brief's format as a draft or final, media named the caller's way, the cast's pictures as references."""
         doc = target.snapshot()
         size = self.showrunner.shot_size(target, doc, shot, final=final)
-        settings = {"template": shot["generation"].get("template", "gen_video"), "resolution": size,
+        catalog = self._catalog(doc)
+        settings = {"template": templates.render_template(doc, shot, catalog), "resolution": size,
                     **self._resolve_settings(ctx, target, shot["generation"].get("settings", {}))}  # the brief's format unless the shot sets its own
         if shot.get("source_range"):  # a shot made from a video follows its video's shape, whatever an older plan wrote
             settings["resolution"] = size
-        entry = templates.resolve(self._catalog(doc), settings["template"])
-        settings.update(templates.planned_length(doc, shot, entry))
-        templates.check_song_render_length(doc, shot, entry, settings)
+        entry = templates.resolve(catalog, settings["template"])
+        shared = 0
+        if shot.get("continues") and entry is not None and entry["task"] in templates.VIDEO_TASKS and "V" in str(entry.get("frames") or ""):
+            settings.pop("video_source", None)
+            settings["keep_frames_video_source"] = ""
+            settings.pop("duration_seconds", None)
+            settings["video_length"] = templates.continuation_video_length(doc, shot, entry)
+            if (shared := templates.continuation_overlap(entry, settings)) > 0:
+                settings["sliding_window_overlap"] = shared
+        else:
+            settings.update(templates.planned_length(doc, shot, entry))
+        templates.check_song_render_length(doc, shot, entry, settings, shared_frames=shared)
         pinned = templates.pinned_cast_photos(doc, shot, entry, settings)
+        has_start_anchor = bool(settings.get("image_start") or shot.get("start_from"))
+        has_end_anchor = bool(settings.get("image_end") or shot.get("end_on"))
         photos = pinned or ([] if settings.get("image_refs") else templates.cast_reference_plan(doc, shot, entry))
         if photos:
             settings["image_refs"] = [ctx.virtualize(str(target.resolve(photo.path))) for photo in photos]
             if isinstance(prompt := settings.get("prompt"), str):
-                settings["prompt"] = templates.with_cast_photo_bindings(prompt, photos, entry, pinned=bool(pinned))
+                anchor_offset = (1 if (shot.get("continues") or has_start_anchor) else 0) + (1 if has_end_anchor else 0)
+                settings["prompt"] = templates.with_cast_photo_bindings(
+                    prompt, photos, entry, pinned=bool(pinned), start_index=1 + anchor_offset
+                )
+        elif (entry is not None and entry["task"] in templates.VIDEO_TASKS and (has_start_anchor or has_end_anchor)
+              and not settings.get("image_refs") and not entry.get("requires_image_refs")):
+            base_vpt = str(settings.get("video_prompt_type", entry.get("reference_video_mode")) or "")
+            if any(flag in base_vpt for flag in "IKF"):
+                settings["video_prompt_type"] = "".join(ch for ch in base_vpt if ch not in "IKF")
         if entry is not None and entry["task"] == "edit_image" and entry.get("sized_by_ref") and settings.get("image_refs") and "video_prompt_type" not in settings:
             settings["video_prompt_type"] = "I"  # an illustrated page keeps the production's format: its references bring the cast, not their picture's size
         if templates.model_speaks(doc, shot, entry) and settings.get("prompt"):
@@ -275,7 +352,7 @@ class ShowrunnerToolbox:
         song = doc["brief"].get("song")
         if song and shot.get("audio_slice") and entry is not None and (entry["audio"] or entry["soundtrack"]):
             song_guide = ctx.virtualize(str(target.resolve(song)))  # render cuts the shot's slice
-            if not settings.get("audio_guide"):
+            if not settings.get("audio_guide") or self._is_production_song_guide(ctx, target, doc, settings["audio_guide"], include_slices=True):
                 settings["audio_guide"] = song_guide
             if entry["task"] in templates.VIDEO_TASKS and settings["audio_guide"] == song_guide and isinstance(prompt := settings.get("prompt"), str):
                 settings["prompt"] = templates.with_song_retake_prompt(doc, shot, prompt)
@@ -310,7 +387,7 @@ class ShowrunnerToolbox:
         settings["image_prompt_type"] = wanted
         if "E" in wanted and (largest := entry["window_max"] or entry["longest_frames"]):
             first, step, fps = entry["take_frames"]
-            overlap = int(settings.get("sliding_window_overlap") or entry["overlap"]) if shot.get("continues") else 0
+            overlap = templates.continuation_overlap(entry, settings) if shot.get("continues") else 0
             frames = math.ceil(model.take_length(doc, shot) * fps) + overlap
             if frames > largest:
                 at = math.floor((largest - overlap) / fps * 10) / 10
@@ -328,35 +405,44 @@ class ShowrunnerToolbox:
         frame = round(model._trim_of(shot)[0] * fps) if at == "start" else round(model._plays_until(shot) * fps) - 1
         return media.video_frame(path, min(max(0, frame), frames - 1), target.folder / "media" / "frames")
 
-    def _continuation(self, ctx, target, shot: dict[str, Any], entry: dict[str, Any], settings: dict[str, Any], song_slice: list[float] | None) -> int:
+    def _continuation(self, ctx, target, shot: dict[str, Any], entry: dict[str, Any], settings: dict[str, Any], song_slice: list[float] | None, *, require_take: bool = True) -> int:
         """A continued shot's start: the last frames the edit plays of the shot before it (its overlap, with their sound), as the video WanGP continues,
         asked for the shot's own frames after them. Returns how many frames of the output are that start, which the take leaves out."""
         doc = target.snapshot()
+        shared = templates.continuation_overlap(entry, settings)
+        if shared <= 0:
+            raise ValueError(f"{shot['id']}: sliding_window_overlap must be at least 1.")
+        video_length = templates.continuation_video_length(doc, shot, entry)
+        settings.pop("video_source", None)
+        settings["keep_frames_video_source"] = ""
+        settings.pop("duration_seconds", None)
+        # one frame of the length is shared with the source; WanGP moves a length to its model's grid, which could make the take shorter than planned
+        settings.update(sliding_window_overlap=shared, video_length=video_length)
         before = model.previous_shot(doc, shot)
         if before is None:
             raise ValueError(f"{shot['id']} continues the shot before it, but it opens the edit.")
         take = model.chosen_take(before)
         if take is None or take.get("kind") != "video":
-            raise ValueError(f"{shot['id']} continues {before['id']}, which has no video take yet: render {before['id']} first.")
+            if require_take:
+                raise ValueError(f"{shot['id']} continues {before['id']}, which has no video take yet: render {before['id']} first.")
+            return shared
         fps = entry["take_frames"][2]
         if abs(float(take["fps"]) - fps) > 0.01:
             raise ValueError(f"{shot['id']} continues {before['id']}, made at {float(take['fps']):g} fps: give {shot['id']} the model of {before['id']}, or one that makes {float(take['fps']):g} fps.")
         end = min(round(model._plays_until(before) * fps), round(float(take["duration_s"]) * fps))
-        shared = int(settings.get("sliding_window_overlap") or entry["overlap"])  # on its model's grid: the window then holds exactly the frames asked for after it
         if (played := end - round(model._trim_of(before)[0] * fps)) < shared:  # the shared frames are frames the edit shows of it
             raise ValueError(f"{shot['id']} continues {before['id']}, which plays {played} frames: fewer than the {shared} its model shares with the video it continues. "
                              f"Make {before['id']} longer, or let {shot['id']} start on its own.")
         clip = media.video_window(target.resolve(take["path"]), end - shared, shared, fps, target.folder / "media" / "continued")
         if guide := settings.get("audio_guide"):  # WanGP reads the driving audio from the first shared frame: the shared frames' sound comes first, or the lips run early
             folder, lead = target.folder / "media" / "slices", shared / fps
-            if song_slice and song_slice[0] >= lead:
-                guide = media.audio_slice(target.resolve(doc["brief"]["song"]), song_slice[0] - lead, song_slice[1], folder)
+            song = target.resolve(doc["brief"].get("song"))
+            if song_slice and song_slice[0] >= lead and song is not None and song.is_file():
+                guide = media.audio_slice(song, song_slice[0] - lead, song_slice[1], folder)
             else:
                 guide = media.prefixed_audio(clip, ctx.resolve(guide), shared, fps, folder)  # a line, the user's recording: after the sound the shot before it ends on
             settings["audio_guide"] = ctx.virtualize(str(guide))
-        first, step, _ = entry["take_frames"]  # one frame of the length is shared with the source; WanGP moves a length to its model's grid, which could make the take shorter than planned
-        length = math.ceil(model.take_length(doc, shot) * fps) + 1
-        settings.update(video_source=ctx.virtualize(str(clip)), sliding_window_overlap=shared, video_length=max(first, first + -(-max(0, length - first) // step) * step))
+        settings["video_source"] = ctx.virtualize(str(clip))
         return shared
 
     @staticmethod
@@ -384,12 +470,49 @@ class ShowrunnerToolbox:
         return self.showrunner.with_cast_loras(doc, shot, templates.resolve(self._catalog(doc), settings["template"]), settings)
 
     @staticmethod
-    def _slice_song(ctx, target, doc: dict[str, Any], shot: dict[str, Any], settings: dict[str, Any]) -> list[float] | None:
+    def _resolve_guide_path(ctx, target, guide: Any) -> Path | None:
+        if not isinstance(guide, str) or not guide.strip():
+            return None
+        path = None
+        resolver = getattr(ctx, "resolve", None)
+        if callable(resolver):
+            try:
+                path = Path(resolver(guide))
+            except Exception:
+                path = None
+        if path is None or not path.is_absolute():
+            if hasattr(target, "resolve"):
+                try:
+                    candidate = target.resolve(guide)
+                    if candidate is not None:
+                        return Path(candidate)
+                except Exception:
+                    pass
+        return path if path is not None else Path(guide)
+
+    @classmethod
+    def _is_production_song_guide(cls, ctx, target, doc: dict[str, Any], guide: Any, *, include_slices: bool = False) -> bool:
+        song_rel = (doc.get("brief") or {}).get("song")
+        song = target.resolve(song_rel) if song_rel else None
+        if song is None or not isinstance(guide, str) or not guide.strip():
+            return False
+        guide_path = cls._resolve_guide_path(ctx, target, guide)
+        for ref in (guide, str(guide_path) if guide_path is not None else guide):
+            if model._same_audio_ref(ref, song_rel, resolve=target.resolve) or model.is_stale_song_guide(
+                doc, ref, include_slices=include_slices, resolve=target.resolve
+            ):
+                return True
+        return False
+
+    @classmethod
+    def _slice_song(cls, ctx, target, doc: dict[str, Any], shot: dict[str, Any], settings: dict[str, Any]) -> list[float] | None:
         """A guide pointing at the production song plays the shot's excerpt. A separate recording already has its own time base."""
         song, guide = target.resolve(doc["brief"].get("song")), settings.get("audio_guide")
-        if song is None or not guide or ctx.resolve(guide).resolve() != song.resolve():
+        if not guide:
             return None
         part = shot.get("audio_slice")
+        if song is None or not cls._is_production_song_guide(ctx, target, doc, guide, include_slices=bool(part)):
+            return None
         if part is None:
             if doc["edit"]["audio_mode"] not in ("song", "mix"):
                 return None
@@ -409,13 +532,19 @@ class ShowrunnerToolbox:
         and what they will render at as the validator measures it, {size: {shot: seconds}}."""
         problems, batch = [], []
         doc = target.snapshot()
+        catalog = self._catalog(doc)
         for shot in [item for item in doc["shots"] if item["id"] in shot_ids and not item["locked"] and item["generation"].get("template") != templates.DRAWN]:
-            if issue := model.song_range_issue(shot):
-                problems.append(issue)
+            if issues := [issue for issue in (model.song_range_issue(shot), model.audio_guide_issue(shot)) if issue]:
+                problems.extend(issues)
                 continue
             try:
                 settings, _ = self._generation_with_loras(ctx, target, shot)
-                self._slice_song(ctx, target, doc, shot, settings)
+                song_slice = self._slice_song(ctx, target, doc, shot, settings)
+                if shot.get("continues"):
+                    entry = templates.resolve(catalog, settings["template"])
+                    self._continuation(ctx, target, shot, entry, settings, song_slice, require_take=False)
+                    if shot.get("cast_photo_pins"):
+                        templates.pinned_cast_photos(doc, shot, entry, settings)
                 batch.append((shot["id"], settings))
             except Exception as error:
                 problems.append(f"{shot['id']}: {error}")
@@ -485,6 +614,15 @@ class ShowrunnerToolbox:
             if doc["audio"].get("analysis"):
                 analysis = doc["audio"]["analysis"]
                 result["song_analysis"] = {key: analysis.get(key) for key in ("duration_s", "bpm", "sections")} | {"bars": analysis.get("bars", [])[:200]}
+            bible = doc.get("bible") or {}
+            result["director_mode"] = {
+                "autonomy": (doc.get("director") or {}).get("autonomy", "collaborative"),
+                "scenes": len(doc.get("scenes") or []),
+                "environments": len(bible.get("environments") or []),
+                "props": len(bible.get("props") or []),
+                "continuity_rules": len(bible.get("continuity_rules") or []),
+                "pending_proposals": [p["id"] for p in doc.get("proposals") or [] if p.get("status") == "pending"],
+            }
             return result
         if section == "shot":  # read before a reshoot or a new prompt: the user's rules for its template go with it
             result = {"revision": doc["revision"], "shot": model.find(doc["shots"], shot, "shot")}
@@ -492,8 +630,12 @@ class ShowrunnerToolbox:
             rules = self.showrunner.host.prompt_rules()
             if rules and (entry := templates.shot_entry(doc, result["shot"], catalog)) and (text := rules.get(name := templates.entry_name(entry))):
                 result.update(user_prompt_rules={name: text}, user_prompt_rules_note=templates.PROMPT_RULES_NOTE)
-            if warnings := templates.reference_warnings(doc, catalog, [result["shot"]["id"]]):
-                result["warnings"] = warnings
+            shot_warnings = templates.reference_warnings(doc, catalog, [result["shot"]["id"]])
+            for issue in (model.song_range_issue(result["shot"]), model.audio_guide_issue(result["shot"])):
+                if issue:
+                    shot_warnings.append(issue)
+            if shot_warnings:
+                result["warnings"] = shot_warnings
             return result
         if section == "timeline":  # before assembling: what assemble would warn about, while it costs no version
             warnings = self._music_warnings(target, target.snapshot(), model.cut_length(doc)) + model.cut_lines(doc) + model.singing_without_song(doc) + model.song_drift(doc) + model.song_words(doc) + model.missing_ends(doc) + self._length_warning(doc) + model.stale_shots(doc)
@@ -659,8 +801,13 @@ class ShowrunnerToolbox:
             if (any(key in canonical and canonical[key] != saved.get(key) for key in ("duration_s", "trim", "audio_slice", "audio_part"))
                     or any(key in timing and timing[key] != saved["generation"]["settings"].get(key) for key in ("video_length", "duration_seconds", "force_fps"))):
                 raise ValueError("A focused Fix keeps the shot's timing. Edit duration, trim, or song cue on the Board before running the fix again.")
-        if isinstance(fields.get("generation"), dict) and isinstance(fields["generation"].get("settings"), dict):
-            fields = {**fields, "generation": {**fields["generation"], "settings": self._portable(ctx, target, fields["generation"]["settings"])}}
+        canonical = model._generation_fields(fields)
+        if isinstance(canonical.get("generation"), dict):
+            settings = canonical["generation"].get("settings")
+            if isinstance(settings, dict):
+                fields = {**canonical, "generation": {**canonical["generation"], "settings": self._portable(ctx, target, settings)}}
+            else:
+                fields = canonical
         result = self._apply(target, [{"op": "update_shot", "shot": shot, "fields": fields, "revision": revision}], revision)
         problems, renders = self._validate(ctx, target, [shot]) if {"generation", "cast", "continues", "start_from", "end_on"} & set(fields) else ([], {})
         warnings = self._warnings(target, [shot]) + problems
@@ -740,6 +887,11 @@ class ShowrunnerToolbox:
             self._apply(target, [{"op": "update_cast", "cast": cast_id, "fields": fields}])
         return {"revision": target.doc["revision"], "cast": cast_id}
 
+    def _block_during_rewrite_prompt(self, ctx, target) -> None:
+        director_state = target.snapshot()["director"]
+        if director_state.get("task") == "rewrite_prompt" and director_state.get("state") in ("queued", "running", "pausing") and self._own(ctx) is not None:
+            raise ValueError("This task only rewrites the shot's prompt: save the new prompt with update_shot and stop without rendering or generating media.")
+
     def _require_shoot(self, ctx, target) -> None:
         doc = target.snapshot()
         if not doc["brief"]["plan_first"] or not model.plan_awaits_shoot(doc):
@@ -754,6 +906,9 @@ class ShowrunnerToolbox:
         and inspection evidence. A take that needs human review ends the director task. new_seed: true draws a new seed instead of the settings' one; a number is the seed to use.
         final: at the brief's target resolution when it has a draft one, with the seed of the shot's take; only when the user asks for it."""
         target = self._production(ctx, production)
+        if target.snapshot().get("director_package") and self.showrunner.packages.busy(target.id):
+            raise ValueError("Wait for the active Director package job to settle.")
+        self._block_during_rewrite_prompt(ctx, target)
         self._only_the_fix(ctx, target, shots)
         self._require_shoot(ctx, target)
         if target.doc["stage"] in ("planning", "review"):  # a plan the user chose not to review goes on to its shoot
@@ -801,13 +956,13 @@ class ShowrunnerToolbox:
         shot = model.find(target.snapshot()["shots"], shot_id, "shot")
         if shot["locked"] and by == "deepy":
             return {"shot": shot_id, "error": "locked by the user"}
-        if issue := model.song_range_issue(shot):
+        if issue := model.song_range_issue(shot) or model.audio_guide_issue(shot):
             return {"shot": shot_id, "error": issue}
         if shot["generation"].get("template") == templates.DRAWN:
             return {"shot": shot_id, "error": "a drawn shot: draw it with draw_svg and record it with record_take (or record_take card=...)"}
         doc = target.snapshot()
         catalog = self._catalog(doc)
-        entry = templates.resolve(catalog, shot["generation"].get("template", "gen_video"))
+        entry = templates.shot_entry(doc, shot, catalog)
         if shot.get("source_range") and ((entry or {}).get("video_edit") or {}).get("input") == "painted_frames" and not shot["cast"] and all(item["path"] == item["source"] for item in shot.get("painted_frames") or []):
             return self._keep_source(ctx, target, shot, doc, by)
         if shot.get("source_range") and (entry or {}).get("video_edit") and len(group := remake_groups.group_of(self._render_groups(doc, entry, requested or [shot_id]), shot_id)) > 1:
@@ -836,12 +991,13 @@ class ShowrunnerToolbox:
         if follows is not None and follows.get("kind", "video") == "video" and (seed := media.generation_seed(target.resolve(follows["path"]))) is not None:
             settings["seed"] = seed  # the take you approved at its draft size
         song_slice = self._slice_song(ctx, target, doc, shot, settings)
+        if not song_slice and settings.get("audio_guide"):
+            if (part := shot.get("audio_part")) and (shot["generation"].get("settings") or {}).get("audio_guide"):
+                guide = ctx.resolve(settings["audio_guide"])
+                end_s = float(part[1]) if part[1] is not None else media.probe(guide)["duration_s"]
+                settings["audio_guide"] = ctx.virtualize(str(media.audio_slice(guide, float(part[0]), end_s, target.folder / "media" / "slices")))
         if not song_slice and not shot.get("audio_slice") and settings.get("audio_guide") and shot.get("duration_s"):  # an independent recording sets its shot's length
             guide = ctx.resolve(settings["audio_guide"])
-            if (part := shot.get("audio_part")) and (shot["generation"].get("settings") or {}).get("audio_guide"):  # a part of a split shot: its seconds of the shot's audio
-                end_s = float(part[1]) if part[1] is not None else media.probe(guide)["duration_s"]
-                guide = media.audio_slice(guide, float(part[0]), end_s, target.folder / "media" / "slices")
-                settings["audio_guide"] = ctx.virtualize(str(guide))
             spoken = media.probe(guide)["duration_s"] or 0.0
             start, end = (list(shot.get("trim") or [0.0, None]) + [None, None])[:2]
             if end is not None and end < spoken + 0.1:  # a trim from an older, shorter line (a new voice, a rewritten line) would cut the end of this one
@@ -862,6 +1018,8 @@ class ShowrunnerToolbox:
         if shot.get("continues"):
             try:
                 shared = self._continuation(ctx, target, shot, entry, settings, song_slice)
+                if shot.get("cast_photo_pins"):
+                    templates.pinned_cast_photos(target.snapshot(), shot, entry, settings)
             except ValueError as error:
                 return {"shot": shot_id, "error": str(error)}
         doc = target.snapshot()
@@ -1009,6 +1167,7 @@ class ShowrunnerToolbox:
         speaker's voice with the same words and note is returned as it is, unless new_take. Give a lip-synced line as the shot's audio_guide;
         lay narration over the edit with edit(tracks) at its shot's start."""
         target = self._production(ctx, production)
+        self._block_during_rewrite_prompt(ctx, target)
         self._only_the_fix(ctx, target, [shot] if isinstance(shot, str) else shot)
         shots = [shot] if isinstance(shot, str) else list(shot)
         if lines is not None and len(shots) != 1:
@@ -1160,6 +1319,7 @@ class ShowrunnerToolbox:
         dark words; design: classic|bold|elegant|minimal|typewriter|storybook, else the production's style.text_design; picture: a shot id, whose
         chosen take shows dimmed behind the words, or an image or video)."""
         target = self._production(ctx, production)
+        self._block_during_rewrite_prompt(ctx, target)
         self._only_the_fix(ctx, target, [shot])
         self._require_shoot(ctx, target)
         if model.find(target.snapshot()["shots"], shot, "shot")["locked"]:
@@ -1208,8 +1368,16 @@ class ShowrunnerToolbox:
         take = model.find(shot["takes"], item["take"], "take")
         if take.get("kind") != "video" or take.get("kept_source"):
             return
+        evidence = self._inspect_take_content(ctx, target, doc, shot, take)
+        self._apply(target, [{"op": "inspect_take", "shot": shot["id"], "take": take["id"], "path": take["path"],
+                              "created": take["created"], "inspection": evidence}], by="system")
+        item["inspection"] = evidence
+
+    def _inspect_take_content(self, ctx, target, doc, shot, take, *, clip_offset=0.0):
         brief, director = doc["brief"], doc["director"]
         requirements = {key: shot.get(key) for key in ("title", "intent", "camera", "notes", "dialogue", "duration_s", "continues", "end_on")}
+        if shot.get("_clip"):
+            requirements.update({key: shot.get(key) for key in ("actions", "camera_track", "expression_track", "audio_track", "start_state", "end_state")})
         requirements["script"] = brief.get("script")
         requirements["rendered_duration_s"] = take.get("duration_s")
         requirements["driving_audio"] = bool(shot.get("audio_slice") or (take.get("settings") or {}).get("audio_guide"))
@@ -1237,12 +1405,12 @@ class ShowrunnerToolbox:
         references = [(member["name"], ctx.virtualize(str(target.resolve(path)))) for member, path in pictured]
         source = ctx.virtualize(str(target.resolve(take["path"])))
         ctx.progress(text=f"Inspecting {shot['id']} {take['id']}", force=True)
-        song_checks = take_inspection.inspect_song(ctx, source, doc, shot, take,
-                                                    lambda: self._inspection_stem(ctx, target, brief["song"]))
-        evidence = take_inspection.inspect(ctx, source, take, requirements, references, song_checks=song_checks)
-        self._apply(target, [{"op": "inspect_take", "shot": shot["id"], "take": take["id"], "path": take["path"],
-                              "created": take["created"], "inspection": evidence}], by="system")
-        item["inspection"] = evidence
+        stem = lambda: self._inspection_stem(ctx, target, brief["song"])
+        if clip_offset:
+            song_checks = take_inspection.inspect_song(ctx, source, doc, shot, take, stem, clip_offset=clip_offset)
+        else:
+            song_checks = take_inspection.inspect_song(ctx, source, doc, shot, take, stem)
+        return take_inspection.inspect(ctx, source, take, requirements, references, song_checks=song_checks)
 
     def _end_after_line(self, target, shot_id: str) -> None:
         """A speaking take recorded from elsewhere ends shortly after its line, as render's do: speaking models fill the rest with invented
@@ -1953,7 +2121,7 @@ class ShowrunnerToolbox:
         return {"shot": shot, "take": recorded["id"], **result}
 
     def log(self, ctx, production: str, text: str, shot: str | None = None) -> dict[str, Any]:
-        target = self._production(ctx, production)
+        target = self._production(ctx, production, allow_in_package=True)
         target.apply([{"op": "log", "text": text, "shot": shot}], by="deepy", record=False)
         return {"revision": target.doc["revision"]}
 
@@ -1964,3 +2132,280 @@ class ShowrunnerToolbox:
                    if (take := model.chosen_take(shot)) and not take.get("verdict")]
         return {"revision": doc["revision"], "stage": doc["stage"], "shots": {status: [shot["id"] for shot in doc["shots"] if shot["status"] == status] for status in model.SHOT_STATUSES if any(shot["status"] == status for shot in doc["shots"])},
                 "awaiting_verdict": waiting, "deliverable": (doc["deliverables"] or [None])[-1], "gpu_seconds": doc["budget"].get("gpu_seconds", 0)}
+
+    # Director Mode (Phase 1-2) ---------------------------------------------------------------------------------------------------
+    def _apply_director_ops(self, ctx, target, ops: list[dict[str, Any]], *, category: str, scope: dict[str, Any], summary: str = "", base_revision: int | None = None,
+                            force_proposal: bool = False) -> dict[str, Any]:
+        from . import director_mode
+
+        # Keep the scope, approval policy and the write on the same production revision.
+        with target.lock:
+            doc = target.snapshot()
+            if scope["level"] == "bible":
+                self._only_the_fix(ctx, target, what=f"the production bible ({scope['domain']})", doc=doc)
+            elif scope["level"] == "scene":
+                for op in ops:
+                    scene_id = op.get("id")
+                    if op["op"] == "scene_remove":
+                        members = [shot["id"] for shot in doc["shots"] if shot.get("scene_id") == scene_id]
+                    else:
+                        fields = op["scene"]
+                        if scene_id and fields.get("id") and scene_id != fields["id"]:
+                            raise ValueError("scene.id must match scene_id.")
+                        members = fields.get("shot_ids") if isinstance(fields.get("shot_ids"), list) else fields.get("shots")
+                    self._only_the_fix(ctx, target, shots=members if isinstance(members, list) else (),
+                                       what="scenes", scene_id=scene_id, doc=doc)
+            else:
+                for op in ops:
+                    self._only_the_fix(ctx, target, shots=[op["shot"]], scene_id=op.get("scene_id"), doc=doc)
+
+            _, diffs = director_mode.preview_ops(doc, ops, by="deepy", base_revision=base_revision)
+            if force_proposal or director_mode.requires_approval(doc, ops, category=category, by="deepy"):
+                staged = target.apply([{"op": "proposal_stage", "ops": ops, "scope": scope, "summary": summary or f"Proposed {category} change",
+                                        "category": category, "base_revision": base_revision}], by="deepy")
+                compact_diffs = [{"path": d.get("path"), "entity": d.get("entity"), "field": d.get("field")} for d in staged[0]["diffs"]]
+                return {"staged": True, "proposal": staged[0]["proposal"], "diffs": compact_diffs, "diff_count": len(compact_diffs), "revision": target.doc["revision"]}
+            results = target.apply(ops, by="deepy", base_revision=base_revision)
+            return {"staged": False, "results": results, "diff_count": len(diffs), "revision": target.doc["revision"]}
+
+    def director_prompt(self, ctx, production: str, shot: str, propose: bool = False) -> dict[str, Any]:
+        """Compile a deterministic prompt and optionally stage it for explicit approval."""
+        target = self._production(ctx, production, read=not propose)
+        with target.lock:
+            doc = target.snapshot()
+            preview = self.showrunner.packages._prompt(target, doc, shot)
+            if not propose:
+                return preview
+            op = self.showrunner.packages.prompt_op(preview)
+            return self._apply_director_ops(ctx, target, [op], category="shot_composition",
+                                            scope={"level": "shot", "shot_id": shot}, force_proposal=True,
+                                            summary=f"Replace the generation prompt for {shot}")
+
+    def director_package(self, ctx, production: str) -> dict[str, Any]:
+        """Read the identifier, progress and next step of the approved package."""
+        target = self._production(ctx, production, read=True)
+        return self.showrunner.packages.progress(target.id)
+
+    def director_package_step(self, ctx, production: str, package: str, step: str) -> dict[str, Any]:
+        """Run a step from the reviewed package. The user starts or resumes it in Director first."""
+        target = self._production(ctx, production, allow_in_package=True)
+        if self._own(ctx) is not target:
+            raise ValueError("Run the package from its Director session.")
+        return self.showrunner.packages.step(ctx, target, package, step)
+
+    def director_context(self, ctx, production: str, scope: str = "project", scene: str | None = None, shot: str | None = None, beat: str | None = None) -> dict[str, Any]:
+        """Return only the relevant Production Bible, scene, shot, beat, adjacent states, and warnings for the requested scope."""
+        from . import director_mode
+
+        target = self._production(ctx, production, read=True)
+        doc = target.snapshot()
+        return director_mode.build_scoped_context(self._usable(ctx, target, doc), self._catalog(doc), scope=scope, scene_id=scene, shot_id=shot, beat_id=beat)
+
+    def director_bible(self, ctx, production: str, domain: str, action: str = "upsert", item: dict[str, Any] | None = None,
+                       items: list[dict[str, Any]] | None = None, item_id: str | None = None,
+                       revision: int | None = None, summary: str = "") -> dict[str, Any]:
+        """Create, update, or remove Production Bible entries (environments, props, or continuity_rules). Batch via `items=[...]` or pass a single `item`."""
+        target = self._production(ctx, production)
+        if action == "remove":
+            if not str(item_id or "").strip():
+                raise ValueError("director_bible remove requires `item_id`.")
+            ops = [{"op": "bible_remove", "domain": domain, "id": item_id}]
+            auto_summary = f"Remove {domain} {item_id}"
+        elif action == "upsert":
+            entries = [*(items or []), *([item] if item is not None else [])]
+            if not entries or any(not isinstance(entry, dict) or not entry for entry in entries):
+                raise ValueError("director_bible upsert requires a non-empty `item` or `items` list.")
+            ops = [{"op": "bible_upsert", "domain": domain, "id": (item_id if len(entries) == 1 else None) or entry.get("id"), "item": dict(entry)} for entry in entries]
+            auto_summary = f"Upsert {len(ops)} {domain} entr{'y' if len(ops) == 1 else 'ies'}"
+        else:
+            raise ValueError(f"Unknown director_bible action {action!r}; use 'upsert' or 'remove'.")
+        category = "character_design" if domain == "props" else "major_direction"
+        return self._apply_director_ops(ctx, target, ops, category=category, scope={"level": "bible", "domain": domain, "id": item_id},
+                                        summary=summary or auto_summary, base_revision=revision)
+
+    def director_scene(self, ctx, production: str, action: str = "upsert", scene: dict[str, Any] | None = None,
+                       scenes: list[dict[str, Any]] | None = None, scene_id: str | None = None,
+                       revision: int | None = None, summary: str = "") -> dict[str, Any]:
+        """Create, update, or remove Scenes and optionally assign shot_ids. Batch via `scenes=[...]` or pass a single `scene`."""
+        target = self._production(ctx, production)
+        if action == "remove":
+            if not str(scene_id or "").strip():
+                raise ValueError("director_scene remove requires `scene_id`.")
+            ops = [{"op": "scene_remove", "id": scene_id}]
+            auto_summary = f"Remove scene {scene_id}"
+        elif action == "upsert":
+            entries = [*(scenes or []), *([scene] if scene is not None else [])]
+            if not entries or any(not isinstance(entry, dict) or not entry for entry in entries):
+                raise ValueError("director_scene upsert requires a non-empty `scene` or `scenes` list.")
+            ops = [{"op": "scene_upsert", "id": (scene_id if len(entries) == 1 else None) or entry.get("id"), "scene": dict(entry)} for entry in entries]
+            auto_summary = f"Upsert {len(ops)} scene{'s' if len(ops) != 1 else ''}"
+        else:
+            raise ValueError(f"Unknown director_scene action {action!r}; use 'upsert' or 'remove'.")
+        return self._apply_director_ops(ctx, target, ops, category="major_direction", scope={"level": "scene", "scene_id": scene_id},
+                                        summary=summary or auto_summary, base_revision=revision)
+
+    def director_beats(self, ctx, production: str, shot: str | None = None, shots: list[dict[str, Any]] | None = None,
+                       actions: list[dict[str, Any]] | None = None, camera_track: list[dict[str, Any]] | None = None,
+                       expression_track: list[dict[str, Any]] | None = None, audio_track: list[dict[str, Any]] | None = None,
+                       start_state: dict[str, Any] | None = None, end_state: dict[str, Any] | None = None, continuity_mode: str | None = None,
+                       intentional_changes: list[dict[str, Any]] | None = None, clip_plan: list[dict[str, Any]] | None = None,
+                       scene_id: str | None = None, revision: int | None = None, summary: str = "") -> dict[str, Any]:
+        """Update only the supplied timecoded tracks or continuity fields on one shot (`shot`) or a batch (`shots=[{shot, ...}]`), preserving untouched tracks and approvals."""
+        target = self._production(ctx, production)
+        track_fields = ("actions", "camera_track", "expression_track", "audio_track", "start_state", "end_state",
+                        "continuity_mode", "intentional_changes", "clip_plan", "scene_id")
+        ops: list[dict[str, Any]] = []
+        if shots is not None:
+            if not isinstance(shots, list) or not shots:
+                raise ValueError("director_beats `shots` must be a non-empty list of {shot, ...} objects.")
+            for idx, entry in enumerate(shots):
+                if not isinstance(entry, dict):
+                    raise ValueError(f"director_beats shots[{idx}] must be an object.")
+                sid = str(entry.get("shot") or entry.get("id") or "").strip()
+                if not sid:
+                    raise ValueError(f"director_beats shots[{idx}] requires `shot`.")
+                unknown = sorted(set(entry) - {"shot", "id", *track_fields})
+                if unknown:
+                    raise ValueError(f"director_beats shots[{idx}] has unknown fields: {', '.join(unknown)}.")
+                op: dict[str, Any] = {"op": "shot_tracks", "shot": sid}
+                for key in track_fields:
+                    if entry.get(key) is not None:
+                        op[key] = entry[key]
+                if len(op) == 2:
+                    raise ValueError(f"director_beats shots[{idx}] ({sid}) requires at least one track or continuity field.")
+                ops.append(op)
+        if shot is not None:
+            op = {"op": "shot_tracks", "shot": shot}
+            supplied = {"actions": actions, "camera_track": camera_track, "expression_track": expression_track, "audio_track": audio_track,
+                        "start_state": start_state, "end_state": end_state, "continuity_mode": continuity_mode,
+                        "intentional_changes": intentional_changes, "clip_plan": clip_plan, "scene_id": scene_id}
+            for key, value in supplied.items():
+                if value is not None:
+                    op[key] = value
+            if len(op) == 2:
+                raise ValueError("director_beats requires at least one track or continuity field to update.")
+            ops.append(op)
+        if not ops:
+            raise ValueError("director_beats requires `shot` (with track/continuity fields) or a non-empty `shots` list.")
+        only_beats = all(set(op) - {"op", "shot"} <= {"actions", "expression_track", "audio_track"} for op in ops)
+        category = "minor_beat_edit" if only_beats else "shot_composition"
+        touched = [op["shot"] for op in ops]
+        scope = {"level": "shot", "shot_id": touched[0]} if len(touched) == 1 else {"level": "project", "shots": touched}
+        auto_summary = f"Update tracks on {', '.join(touched)}"
+        result = self._apply_director_ops(ctx, target, ops, category=category, scope=scope, summary=summary or auto_summary, base_revision=revision)
+        if not result.get("staged"):
+            doc = target.snapshot()
+            from . import director_mode
+            warnings = []
+            for sid in touched:
+                warnings.extend(w for w in director_mode.validate_continuity(doc, shot_id=sid) if w.get("severity") == "warning")
+            if warnings:
+                result["warnings"] = warnings
+        return result
+
+    def director_validate(self, ctx, production: str, shot: str | None = None) -> dict[str, Any]:
+        """Run deterministic timing, continuity, and read-only backend capability validation (never renders)."""
+        from . import director_mode
+
+        target = self._production(ctx, production, read=True)
+        doc = target.snapshot()
+        return director_mode.validate_director_plan(doc, self._catalog(doc), shot_id=shot)
+
+    def director_references(self, ctx, production: str, shot: str | None = None) -> dict[str, Any]:
+        """Run the deterministic Reference Strategy Advisor (reusable vs missing assets, recommended previs slots; zero GPU)."""
+        from . import director_mode
+
+        target = self._production(ctx, production, read=True)
+        doc = target.snapshot()
+        return director_mode.recommend_references(self._usable(ctx, target, doc), self._catalog(doc), shot_id=shot)
+
+    def director_storyboard(
+        self,
+        ctx,
+        production: str,
+        shot: str,
+        slot: str = "storyboard",
+        prompt: str | None = None,
+        image: str | None = None,
+        tier: str | None = None,
+        revision: int | None = None,
+        summary: str = "",
+    ) -> dict[str, Any]:
+        """Generate on-demand (or attach an existing `image`) rough storyboard or start/end keyframe for `shot.previs[slot]`."""
+        from . import director_mode
+
+        if slot not in director_mode.PREVIS_SLOTS:
+            raise ValueError(f"Unknown previs slot {slot!r}. Known: {', '.join(director_mode.PREVIS_SLOTS)}.")
+        target = self._production(ctx, production)
+        self._block_during_rewrite_prompt(ctx, target)
+        final_tier = tier if tier in director_mode.PREVIS_TIERS else ("rough" if slot == "storyboard" else "refined")
+
+        # Validate scope, locks, and revision atomically BEFORE any GPU generation or file adoption.
+        with target.lock:
+            doc = target.snapshot()
+            effective_rev = doc["revision"] if revision is None else revision
+            shot_obj = model.find(doc["shots"], shot, "shot")
+            self._only_the_fix(ctx, target, shots=[shot], scene_id=shot_obj.get("scene_id"), doc=doc)
+            final_prompt = str(prompt or "").strip() or director_mode.build_previs_prompt(doc, shot_obj, slot=slot)
+            probe_op = {"op": "shot_previs", "shot": shot, "slot": slot, "path": "media/previs/_probe.png", "prompt": final_prompt, "tier": final_tier}
+            director_mode.preview_ops(doc, [probe_op], by="deepy", base_revision=effective_rev)
+            settings = None if image else self.showrunner._previs_image_settings(
+                target, doc, shot_obj, slot=slot, prompt=final_prompt, tier=final_tier, virtualize=ctx.virtualize
+            )
+
+        dest_dir = target.folder / "media" / "previs"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        if image:
+            src_path = Path(ctx.resolve(image))
+            suffix = src_path.suffix.lower()
+            if not src_path.is_file() or suffix not in media.IMAGE_EXTENSIONS or media.kind_of(f"x{suffix}") != "image":
+                allowed = ", ".join(sorted(media.IMAGE_EXTENSIONS))
+                raise ValueError(f"director_storyboard `image` must point to an existing image file ({allowed}).")
+            media.verify_image(src_path)
+            stored = media.import_file(src_path, dest_dir, name=f"{shot}_{slot}{suffix}")
+        else:
+            result = ctx.call("wangp_generate", {"settings": settings})
+            entries = media_entries(result)
+            out_raw = entries[0]["path"] if entries else ((result.get("outputs") or [{}])[0].get("path") if isinstance(result, dict) else None)
+            if not out_raw:
+                errors = (result.get("errors") if isinstance(result, dict) else None) or ((result.get("result") or {}).get("errors") if isinstance(result, dict) else None) or ["Image generation returned no output."]
+                raise RuntimeError(f"Previs generation failed: {errors[0]}")
+            src_path = Path(ctx.resolve(out_raw))
+            suffix = src_path.suffix.lower() or ".png"
+            stored = media.import_file(src_path, dest_dir, name=f"{shot}_{slot}{suffix}")
+
+        rel_path = target.rel(stored)
+        op = {
+            "op": "shot_previs",
+            "shot": shot,
+            "slot": slot,
+            "path": rel_path,
+            "prompt": final_prompt,
+            "tier": final_tier,
+            "created": model.now(),
+        }
+        try:
+            res = self._apply_director_ops(
+                ctx,
+                target,
+                [op],
+                category="shot_composition",
+                scope={"level": "shot", "shot_id": shot},
+                summary=summary or f"Set {slot} previs for {shot}",
+                base_revision=effective_rev,
+            )
+        except Exception:
+            stored.unlink(missing_ok=True)
+            raise
+        virtual_path = ctx.virtualize(str(target.resolve(rel_path)))
+        res["slot"] = slot
+        res["path"] = virtual_path
+        if not res.get("staged"):
+            for item in res.get("results") or []:
+                previs_map = item.get("previs") if isinstance(item, dict) else None
+                if isinstance(previs_map, dict):
+                    for sname in director_mode.PREVIS_SLOTS:
+                        entry = previs_map.get(sname)
+                        if isinstance(entry, dict) and entry.get("path"):
+                            entry["path"] = ctx.virtualize(str(target.resolve(entry["path"])))
+        return res

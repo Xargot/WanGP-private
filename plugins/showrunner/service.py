@@ -57,8 +57,13 @@ class _DirectContext:
         if settings.get("seed") == -1:  # the take keeps the seed it really had, for Same again
             settings = {**settings, "seed": random.randint(0, 2 ** 31 - 1)}
         host, production_id = self.showrunner.host, self.production.id
-        self.job = host.submit_generation(settings, host.production_workspace(self.production.snapshot()["title"], self.outputs_dir), on_progress=lambda update: self.showrunner.store.publish(
+        workspace = host.production_workspace(self.production.snapshot()["title"], self.outputs_dir)
+        if self.stopped:
+            raise model.OperationError("Cancelled before submission.")
+        self.job = host.submit_generation(settings, workspace, on_progress=lambda update: self.showrunner.store.publish(
             {"type": "render", "production": production_id, "shot": self.shot, "progress": getattr(update, "progress", None), "status": getattr(update, "status", "")}))
+        if self.stopped:
+            self.job.cancel()
         result = self.job.result()
         files = list(getattr(result, "generated_files", None) or [])
         if getattr(result, "success", False) and files:
@@ -70,7 +75,9 @@ class _DirectContext:
 class Showrunner:
     def __init__(self, store: ProductionStore, host):
         self.store, self.host = store, host
-        self.director = Director(store, host, settle=self.settle)
+        from .package_execution import ProductionPackages
+        self.packages = ProductionPackages(self)
+        self.director = Director(store, host, settle=self.settle, package_finished=self.packages.handoff_finished, package_busy=self.packages.busy)
         self._renders: dict[tuple[str, str], Any] = {}
         self._voice_changes: set[str] = set()  # productions whose song is changing voice
         self._upscales: set[str] = set()  # productions with a version being upscaled
@@ -662,9 +669,13 @@ class Showrunner:
     def rerun(self, production_id: str, shot_id: str, *, new_seed: bool = True) -> dict[str, Any]:
         """Render a new take of a shot from its last take's settings with the shot's current prompt, without Deepy."""
         production = self.store.get(production_id)
+        if self.director.is_running(production_id) is True:
+            raise RuntimeError("The showrunner is working on this production: this comes back when it finishes, or after Pause or Stop.")
+        if self.packages.busy(production_id) is True:
+            raise RuntimeError("A production package is already rendering.")
         doc = production.snapshot()
         shot = model.find(doc["shots"], shot_id, "shot")
-        if issue := model.song_range_issue(shot):
+        if issue := model.song_range_issue(shot) or model.audio_guide_issue(shot):
             raise ValueError(issue)
         if shot.get("source_range") and shot["takes"]:  # a remake's shot renders from its own settings, with the neighbours it renders together with
             self.render_directly(production_id, [shot_id])
@@ -674,7 +685,18 @@ class Showrunner:
             raise ValueError("This shot has no take with saved settings yet: use Render now.")
         tier = take.get("tier")
         ends = {"image_start", "image_end"}
-        if "cast_photo_pins" in shot or shot.get("continues") or shot.get("start_from") or shot.get("end_on") or ends & set(take["settings"]) or ends & set(shot["generation"].get("settings") or {}) or shot.get("audio_slice") or templates.own_audio(shot):
+        take_guide = take["settings"].get("audio_guide")
+        song_rel = doc["brief"].get("song")
+        stale_take_song = False
+        if song_rel and doc["edit"].get("audio_mode") in ("song", "mix") and isinstance(take_guide, str) and take_guide.strip():
+            stale_take_song = (
+                model._same_audio_ref(take_guide, song_rel, resolve=production.resolve)
+                or model.is_stale_song_guide(doc, take_guide, resolve=production.resolve)
+            )
+        if ("cast_photo_pins" in shot or shot.get("continues") or shot.get("start_from") or shot.get("end_on")
+                or ends & set(take["settings"]) or ends & set(shot["generation"].get("settings") or {})
+                or shot.get("audio_slice") or templates.own_audio(shot)
+                or model.invalid_audio_guide(take["settings"]) or stale_take_song):
             # Rebuild the shot with the current cast references, pictures, and audio, including its excerpt of the current song.
             self.render_directly(production_id, [shot_id], final=tier == "final", new_seed=True if new_seed else take["settings"].get("seed", False))
             return {"shot": shot_id, "status": "rendering"}
@@ -749,15 +771,17 @@ class Showrunner:
         production = self.store.get(production_id)
         if self.director.status(production_id)["running"]:
             raise RuntimeError("The showrunner is working on this production: this comes back when it finishes, or after Pause or Stop.")
+        if self.packages.busy(production_id):
+            raise RuntimeError("A production package is already rendering.")
         doc = production.snapshot()
         catalog, ops, statuses = self.catalog(doc), [], {}
         for shot_id in shot_ids:
             shot = model.find(doc["shots"], shot_id, "shot")
             statuses[shot_id], generation = shot["status"], {}
-            if shot["generation"].get("template") == "gen_video" and (template := templates.template_for(doc, shot, catalog)):  # every shot's default: nobody chose its model
-                generation["template"] = template
+            if shot["generation"].get("template") == "gen_video" and "template" not in shot["generation"].get("settings", {}):
+                generation["template"] = templates.render_template(doc, shot, catalog)
             if not model.shot_prompt(shot).strip():
-                entry = templates.resolve(catalog, generation.get("template") or shot["generation"].get("template"))
+                entry = templates.shot_entry(doc, shot, catalog)
                 if not (prompt := model.compiled_prompt(doc, shot, lip_sync=not templates.model_speaks(doc, shot, entry))):
                     raise ValueError(f"{shot['title'] or shot_id} has nothing to render yet: write what happens in it, or its prompt.")
                 generation["settings"] = {"prompt": prompt}
@@ -844,6 +868,396 @@ class Showrunner:
                           {"op": "stage", "stage": "delivered" if finished else "editing"}], by=by)  # delivered only when no shot is left to shoot or redo
         self.store.publish({"type": "assemble", "production": production_id, "state": "done", "path": facts["path"]})
         return {**facts, "method": result["method"], "seconds": result["seconds"]}
+
+    def director_validation(self, production_id: str, shot_id: str | None = None) -> dict[str, Any]:
+        from . import director_mode
+        doc = self.store.get(production_id).snapshot()
+        return director_mode.validate_director_plan(doc, self.catalog(doc), shot_id=shot_id)
+
+    def director_context(self, production_id: str, *, scope: str = "project", scene_id: str | None = None, shot_id: str | None = None, beat_id: str | None = None) -> dict[str, Any]:
+        from . import director_mode
+        doc = self.store.get(production_id).snapshot()
+        return director_mode.build_scoped_context(doc, self.catalog(doc), scope=scope, scene_id=scene_id, shot_id=shot_id, beat_id=beat_id)
+
+    def director_references(self, production_id: str, shot_id: str | None = None) -> dict[str, Any]:
+        from . import director_mode
+        doc = self.store.get(production_id).snapshot()
+        return director_mode.recommend_references(doc, self.catalog(doc), shot_id=shot_id)
+
+    def _previs_image_settings(self, production, doc: dict[str, Any], shot: dict[str, Any], *, slot: str, prompt: str, tier: str, virtualize=None) -> dict[str, Any]:
+        catalog = self.catalog(doc)
+        eff = templates.effective(doc, catalog)
+        ref_items: list[tuple[str, str]] = []  # (path_for_settings, binding_description)
+        seen_refs: set[str] = set()
+
+        def _add_ref(rel_or_abs: str | None, role_desc: str) -> bool:
+            if not rel_or_abs:
+                return False
+            resolved = production.resolve(rel_or_abs)
+            if resolved is not None and resolved.is_file():
+                val = virtualize(str(resolved)) if virtualize else str(resolved)
+                if val not in seen_refs:
+                    seen_refs.add(val)
+                    ref_items.append((val, role_desc))
+                    return True
+            return False
+
+        # Chain existing previs keyframes cleanly:
+        # - Edit in place from a SINGLE existing scene frame in native "KI" mode so camera framing,
+        #   lighting, background, and exact cast count stay locked. Passing two full scene frames
+        #   under "I" mode causes multi-ref image models to clone every person from both frames.
+        previs = shot.get("previs") or {}
+        used_scene_frame = False
+        if slot == "end_keyframe":
+            if _add_ref(
+                (previs.get("start_keyframe") or {}).get("path"),
+                "is the opening frame of this exact shot — preserve its camera lens, perspective, background, lighting, and grounded subjects while evolving naturally to the final frame",
+            ):
+                used_scene_frame = True
+        elif slot == "storyboard":
+            if _add_ref(
+                (previs.get("start_keyframe") or {}).get("path"),
+                "is the opening frame of this exact shot — preserve its camera lens, perspective, background, lighting, and exact cast without duplicating people while showing the mid-action moment",
+            ):
+                used_scene_frame = True
+            elif _add_ref(
+                (previs.get("end_keyframe") or {}).get("path"),
+                "is the closing frame of this exact shot — preserve its camera lens, perspective, background, lighting, and exact cast without duplicating people while showing the mid-action moment",
+            ):
+                used_scene_frame = True
+
+        used_cast_cutout = False
+        if not used_scene_frame:
+            cast_by_id = {c["id"]: c for c in doc.get("cast") or []}
+            for cid in shot.get("cast") or []:
+                member = cast_by_id.get(cid)
+                if not member:
+                    continue
+                name = member.get("name") or cid
+                if _add_ref(
+                    member.get("master") or (member.get("images") or [None])[0],
+                    f"shows {name} for face, hair, and wardrobe identity only (ignore its plain background)",
+                ):
+                    used_cast_cutout = True
+            scenes_by_id = {sc["id"]: sc for sc in doc.get("scenes") or []}
+            envs_by_id = {e["id"]: e for e in (doc.get("bible") or {}).get("environments") or []}
+            scene = scenes_by_id.get(shot.get("scene_id"))
+            state = (shot.get("end_state") or {}) if slot == "end_keyframe" else (shot.get("start_state") or {})
+            env_id = state.get("environment_id") or (scene.get("environment_id") if scene else None)
+            env = envs_by_id.get(env_id) if env_id else None
+            if env:
+                env_name = env.get("name") or env["id"]
+                for ref in env.get("references") or []:
+                    if _add_ref(ref, f"shows the {env_name} setting, lighting, and atmosphere"):
+                        break
+        edit_template = eff.get("image_edits")
+        edit_entry = templates.resolve(catalog, edit_template) if edit_template else None
+        use_edit = bool(ref_items and edit_template and (edit_entry is None or edit_entry.get("refs", True)))
+        template = edit_template if use_edit else (eff.get("images") or "gen_image")
+        chosen_entry = edit_entry if use_edit else templates.resolve(catalog, template)
+        brief = doc.get("brief") or {}
+        res_tier = model.tier_name(brief, final=(tier != "rough"))
+        resolution = model.RESOLUTIONS.get(brief.get("aspect", "16:9"), model.RESOLUTIONS["16:9"]).get(res_tier) or model.resolution(brief)
+        final_prompt = prompt.strip()
+        settings: dict[str, Any] = {"template": template, "prompt": final_prompt, "resolution": resolution}
+        if use_edit:
+            limit = int(edit_entry.get("reference_image_limit") or 0) if isinstance(edit_entry, dict) else 0
+            selected = ref_items[:limit] if limit > 0 else ref_items
+            settings["image_refs"] = [path for path, _ in selected]
+            tag_tpl = (edit_entry.get("reference_picture_tag") if isinstance(edit_entry, dict) else None) or "Image {index}"
+            bindings = " ".join(f"{tag_tpl.format(index=idx)} {desc}." for idx, (_, desc) in enumerate(selected, 1))
+            grounding = (
+                " Natural single-camera movie still with realistic perspective, grounded contact shadows, "
+                "and matched scene lighting on skin and wardrobe; no pasted cutouts, floating figures, or duplicated people."
+                if (used_cast_cutout or used_scene_frame or slot in ("start_keyframe", "end_keyframe")) else ""
+            )
+            sep = "" if final_prompt.endswith((".", "!", "?")) else "."
+            settings["prompt"] = f"{final_prompt}{sep} {bindings}{grounding}".strip()
+            # Keep native in-place edit mode ("KI") whenever editing directly from an existing scene keyframe
+            # so camera framing, background, and cast count stay locked to Image 1; use "I" for fresh cast-cutout compositions.
+            in_place_edit = slot in ("end_keyframe", "storyboard") and used_scene_frame
+            if isinstance(chosen_entry, dict) and chosen_entry.get("sized_by_ref") and not in_place_edit:
+                settings["video_prompt_type"] = "I"
+        return settings
+
+    def generate_previs(self, production_id: str, shot_id: str, *, slot: str = "storyboard", prompt: str | None = None, tier: str | None = None) -> dict[str, Any]:
+        from . import director_mode
+        if slot not in director_mode.PREVIS_SLOTS:
+            raise ValueError(f"Unknown previs slot {slot!r}. Known: {', '.join(director_mode.PREVIS_SLOTS)}.")
+        production = self.store.get(production_id)
+        with production.lock:
+            doc = production.snapshot()
+            shot = model.find(doc["shots"], shot_id, "shot")
+            existing_slot = (shot.get("previs") or {}).get(slot)
+            if isinstance(existing_slot, dict) and existing_slot.get("locked"):
+                raise model.OperationError(f"Shot {shot_id}: previs {slot} is locked; unlock it before regenerating.")
+            initial_slot = copy.deepcopy(existing_slot)
+            final_prompt = str(prompt or "").strip() or director_mode.build_previs_prompt(doc, shot, slot=slot)
+            final_tier = tier if tier in director_mode.PREVIS_TIERS else ("rough" if slot == "storyboard" else "refined")
+            settings = self._previs_image_settings(production, doc, shot, slot=slot, prompt=final_prompt, tier=final_tier)
+        context = _DirectContext(self, production)
+        context.shot = shot_id
+        with self.host.gpu_turn(context.cancelled):
+            started = time.time()
+            result = context.call("wangp_generate", {"settings": settings})
+            gpu_s = time.time() - started
+        production.apply([{"op": "budget", "gpu_seconds": gpu_s}], by="system", record=False)
+        outputs = result.get("outputs") or []
+        if not outputs or not outputs[0].get("path"):
+            errors = result.get("errors") or (result.get("result") or {}).get("errors") or ["Image generation returned no output."]
+            raise RuntimeError(f"Previs generation failed: {errors[0]}")
+        out_path = Path(outputs[0]["path"])
+        dest_dir = production.folder / "media" / "previs"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        suffix = out_path.suffix.lower() or ".png"
+        stored = media.import_file(out_path, dest_dir, name=f"{shot_id}_{slot}{suffix}")
+        rel_path = production.rel(stored)
+        try:
+            with production.lock:
+                cur_shot = model.find(production.doc["shots"], shot_id, "shot")
+                cur_slot = (cur_shot.get("previs") or {}).get(slot)
+                if isinstance(cur_slot, dict) and cur_slot.get("locked"):
+                    raise model.OperationError(f"Shot {shot_id}: previs {slot} was locked while generating; unlock it before regenerating.")
+                if cur_slot != initial_slot:
+                    raise model.OperationError(f"Shot {shot_id}: previs {slot} changed while generating; keeping the newer asset.")
+                production.apply(
+                    [{"op": "shot_previs", "shot": shot_id, "slot": slot, "path": rel_path, "prompt": final_prompt, "tier": final_tier}],
+                    by="user",
+                )
+        except Exception:
+            stored.unlink(missing_ok=True)
+            raise
+        return {"shot": shot_id, "slot": slot, "path": rel_path, "prompt": final_prompt, "tier": final_tier, "doc": production.snapshot()}
+
+    def upload_previs(self, production_id: str, shot_id: str, slot: str, filename: str, data_path: Path, prompt: str = "") -> dict[str, Any]:
+        from . import director_mode
+        if slot not in director_mode.PREVIS_SLOTS:
+            raise ValueError(f"Unknown previs slot {slot!r}. Known: {', '.join(director_mode.PREVIS_SLOTS)}.")
+        suffix = Path(filename).suffix.lower()
+        if suffix not in media.IMAGE_EXTENSIONS or media.kind_of(f"x{suffix}") != "image":
+            allowed = ", ".join(sorted(media.IMAGE_EXTENSIONS))
+            raise ValueError(f"Previs uploads must be image files ({allowed}).")
+        media.verify_image(data_path)
+        production = self.store.get(production_id)
+        shot = model.find(production.snapshot()["shots"], shot_id, "shot")
+        existing_slot = (shot.get("previs") or {}).get(slot)
+        if isinstance(existing_slot, dict) and existing_slot.get("locked"):
+            raise model.OperationError(f"Shot {shot_id}: previs {slot} is locked; unlock it before replacing.")
+        dest_dir = production.folder / "media" / "previs"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        stored = media.import_file(data_path, dest_dir, move=True, name=f"{shot_id}_{slot}{suffix}")
+        rel_path = production.rel(stored)
+        tier = "rough" if slot == "storyboard" else "refined"
+        try:
+            with production.lock:
+                cur_shot = model.find(production.doc["shots"], shot_id, "shot")
+                cur_slot = (cur_shot.get("previs") or {}).get(slot)
+                if isinstance(cur_slot, dict) and cur_slot.get("locked"):
+                    raise model.OperationError(f"Shot {shot_id}: previs {slot} is locked; unlock it before replacing.")
+                production.apply(
+                    [{"op": "shot_previs", "shot": shot_id, "slot": slot, "path": rel_path, "prompt": str(prompt or ""), "tier": tier}],
+                    by="user",
+                )
+        except Exception:
+            stored.unlink(missing_ok=True)
+            raise
+        return {"shot": shot_id, "slot": slot, "path": rel_path, "doc": production.snapshot()}
+
+    def previs_from_shot(
+        self,
+        production_id: str,
+        shot_id: str,
+        *,
+        slot: str = "start_keyframe",
+        source_shot_id: str | None = None,
+        at: str = "end",
+    ) -> dict[str, Any]:
+        """Extract an exact frame (CPU-only) from another shot's take (or previs keyframe) into `shot.previs[slot]`."""
+        from . import director_mode
+        if slot not in director_mode.PREVIS_SLOTS:
+            raise ValueError(f"Unknown previs slot {slot!r}. Known: {', '.join(director_mode.PREVIS_SLOTS)}.")
+        if at not in ("start", "end"):
+            raise ValueError(f"at must be 'start' or 'end', got {at!r}.")
+        production = self.store.get(production_id)
+        with production.lock:
+            doc = production.snapshot()
+            shot = model.find(doc["shots"], shot_id, "shot")
+            existing_slot = (shot.get("previs") or {}).get(slot)
+            if isinstance(existing_slot, dict) and existing_slot.get("locked"):
+                raise model.OperationError(f"Shot {shot_id}: previs {slot} is locked; unlock it before replacing.")
+            initial_slot = copy.deepcopy(existing_slot)
+            if source_shot_id:
+                source_shot = model.find(doc["shots"], source_shot_id, "shot")
+            elif slot == "start_keyframe" and isinstance(shot.get("start_from"), dict) and shot["start_from"].get("shot"):
+                source_shot = model.find(doc["shots"], shot["start_from"]["shot"], "shot")
+                at = shot["start_from"].get("at") if shot["start_from"].get("at") in ("start", "end") else at
+            else:
+                source_shot = model.previous_shot(doc, shot)
+                if source_shot is None:
+                    raise model.OperationError(f"Shot {shot_id} has no previous shot in the edit.")
+
+        # Resolve the exact frame outside the production lock (ffmpeg frame extraction can take ~100-300 ms).
+        take = model.chosen_take(source_shot)
+        src_image: Path | None = None
+        source = None
+        if take is not None and take.get("kind") in ("video", "image"):
+            take_path = production.resolve(take.get("path"))
+            if take_path is not None and production.owns(take_path) and take_path.is_file():
+                take_info = dict(take)
+                if take_info.get("kind") == "video" and (not take_info.get("fps") or not take_info.get("duration_s")):
+                    probed = media.probe(take_path)
+                    if not take_info.get("fps"):
+                        take_info["fps"] = probed.get("fps") or 24.0
+                    if not take_info.get("duration_s"):
+                        take_info["duration_s"] = probed.get("duration_s") or source_shot.get("duration_s") or 1.0
+                src_image = ShowrunnerToolbox._take_frame(production, source_shot, take_info, at)
+                source = {"shot": source_shot["id"], "at": at}
+        if src_image is None:
+            fallback_slot = "end_keyframe" if at == "end" else "start_keyframe"
+            prev_entry = (source_shot.get("previs") or {}).get(fallback_slot)
+            if isinstance(prev_entry, dict) and prev_entry.get("path"):
+                cand = production.resolve(prev_entry["path"])
+                if cand is not None and production.owns(cand) and cand.is_file():
+                    src_image = cand
+        if src_image is None or not src_image.is_file():
+            raise model.OperationError(
+                f"Shot {source_shot['id']} has no take or {'end' if at == 'end' else 'start'} keyframe yet."
+            )
+
+        media.verify_image(src_image)
+        dest_dir = production.folder / "media" / "previs"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        suffix = src_image.suffix.lower() if src_image.suffix.lower() in media.IMAGE_EXTENSIONS else ".png"
+        stored = media.import_file(src_image, dest_dir, name=f"{shot_id}_{slot}{suffix}")
+        rel_path = production.rel(stored)
+        label = f"{'First' if at == 'start' else 'Last'} frame of {source_shot['id']} ({source_shot.get('title') or source_shot['id']})"
+        tier = "rough" if slot == "storyboard" else "refined"
+        try:
+            with production.lock:
+                cur_shot = model.find(production.doc["shots"], shot_id, "shot")
+                cur_slot = (cur_shot.get("previs") or {}).get(slot)
+                if isinstance(cur_slot, dict) and cur_slot.get("locked"):
+                    raise model.OperationError(f"Shot {shot_id}: previs {slot} is locked; unlock it before replacing.")
+                if cur_slot != initial_slot:
+                    raise model.OperationError(f"Shot {shot_id}: previs {slot} changed while extracting frame; keeping the newer asset.")
+                production.apply(
+                    [{"op": "shot_previs", "shot": shot_id, "slot": slot, "path": rel_path, "prompt": label,
+                      "tier": tier, **({"item": {"source": source}} if source else {})}],
+                    by="user",
+                )
+        except Exception:
+            stored.unlink(missing_ok=True)
+            raise
+        return {"shot": shot_id, "slot": slot, "source_shot": source_shot["id"], "at": at, "path": rel_path, "doc": production.snapshot()}
+
+    def validate_promote_previs(
+        self,
+        production,
+        doc: dict[str, Any],
+        shot_id: str | None,
+        slot: str | None,
+        *,
+        replace: bool = False,
+        promoted_paths: set[str] | None = None,
+    ) -> None:
+        import math
+        shot = model.find(doc["shots"], shot_id, "shot")
+        if slot not in ("start_keyframe", "end_keyframe"):
+            raise model.OperationError("Only 'start_keyframe' or 'end_keyframe' can be promoted to render settings (not rough 'storyboard').")
+        target_key = "image_start" if slot == "start_keyframe" else "image_end"
+        settings = (shot.get("generation") or {}).get("settings") or {}
+        if promoted_paths is None:
+            entry_slot = (shot.get("previs") or {}).get(slot)
+            if not isinstance(entry_slot, dict) or not entry_slot.get("path"):
+                raise model.OperationError(f"Shot {shot['id']} has no {slot} image to promote.")
+            paths = [entry_slot["path"]]
+        else:
+            # Native frame settings support a single path or an ordered list of paths.
+            value = settings.get(target_key)
+            if value is None or value == "" or value == []:
+                return
+            paths = value if isinstance(value, list) else [value]
+            if any(not isinstance(path, str) or not path.strip() or "\0" in path for path in paths):
+                raise model.OperationError(f"Shot {shot['id']}: {target_key} must be an image path or a list of image paths.")
+            paths = [path for path in paths if path in promoted_paths]
+            if not paths:
+                return
+        for path in paths:
+            resolved = production.resolve(path)
+            if resolved is None or not production.owns(resolved) or not resolved.is_file():
+                raise model.OperationError(f"Previs {slot} image file is missing or outside the production folder.")
+
+        if promoted_paths is None:
+            # Preserve conflicting shot anchors unless the user explicitly asked to replace them.
+            if slot == "start_keyframe" and not replace and (shot.get("continues") or shot.get("start_from")):
+                anchor = "continues the previous shot" if shot.get("continues") else f"starts from {shot['start_from'].get('shot')}"
+                raise model.OperationError(
+                    f"Shot {shot['id']} already {anchor}. Clear that anchor or confirm replacement (replace=true) before promoting start_keyframe."
+                )
+            if slot == "end_keyframe" and not replace and shot.get("end_on"):
+                raise model.OperationError(
+                    f"Shot {shot['id']} already ends on {shot['end_on'].get('shot')}. Clear end_on or confirm replacement (replace=true) before promoting end_keyframe."
+                )
+        if shot.get("cast_photo_pins"):
+            raise model.OperationError(
+                f"Shot {shot['id']} has pinned cast photos, which cannot be combined with a start/end keyframe. Clear pinned cast photos first."
+            )
+
+        catalog = self.catalog(doc)
+        if catalog:
+            eff_tpl = templates.render_template(doc, shot, catalog)
+            tpl_entry = templates.resolve(catalog, eff_tpl)
+            if tpl_entry is None or tpl_entry.get("task") not in templates.VIDEO_TASKS:
+                raise model.OperationError(
+                    f"{shot['id']} uses {eff_tpl!r}, which is not a video model and cannot use start/end keyframes."
+                )
+            has_start = (slot == "start_keyframe") or bool(settings.get("image_start") or shot.get("start_from"))
+            has_cont = bool(shot.get("continues")) and not (promoted_paths is None and slot == "start_keyframe" and replace)
+            has_end = (slot == "end_keyframe") or bool(settings.get("image_end") or shot.get("end_on"))
+            wanted = "".join(letter for letter, used in (("S", has_start), ("V", has_cont), ("E", has_end)) if used)
+            supported = str(tpl_entry.get("frames") or "")
+            if missing := [letter for letter in wanted if letter not in supported]:
+                words = {"S": "start on a picture", "E": "end on a picture", "V": "continue another shot"}
+                same_task = [item for item in catalog if item.get("task") == tpl_entry.get("task") and all(l in str(item.get("frames") or "") for l in wanted)]
+                any_video = [item for item in catalog if item.get("task") in templates.VIDEO_TASKS and all(l in str(item.get("frames") or "") for l in wanted)]
+                able = same_task or any_video
+                alt = (able[0].get("label") or templates.entry_name(able[0])) if able else None
+                model_label = tpl_entry.get("label") or tpl_entry.get("name") or eff_tpl
+                raise model.OperationError(
+                    f"{shot['id']}'s model ({model_label}) cannot {' or '.join(words[l] for l in missing)}"
+                    + (f": switch to a compatible model such as {alt}." if alt else ".")
+                )
+            if "E" in wanted and (largest := tpl_entry.get("window_max") or tpl_entry.get("longest_frames")) and tpl_entry.get("take_frames"):
+                fps = tpl_entry["take_frames"][2]
+                if fps:
+                    overlap = templates.continuation_overlap(tpl_entry, settings) if has_cont else 0
+                    frames = math.ceil(model.take_length(doc, shot) * fps) + overlap
+                    if frames > largest:
+                        at = math.floor((largest - overlap) / fps * 10) / 10
+                        raise model.OperationError(
+                            f"{shot['id']} ends on its end keyframe after {model.take_length(doc, shot):g} s, "
+                            f"but its model holds an end frame only in a {largest / fps:.1f} s window: "
+                            f"shorten or split the shot (around {at:g} s) first."
+                        )
+
+    def promote_previs(self, production_id: str, shot_id: str, slot: str, *, replace: bool = False) -> dict[str, Any]:
+        production = self.store.get(production_id)
+        with production.lock:
+            doc = production.snapshot()
+            self.validate_promote_previs(production, doc, shot_id, slot, replace=replace)
+            shot = model.find(doc["shots"], shot_id, "shot")
+            catalog = self.catalog(doc)
+            gen = shot.get("generation") or {}
+            settings = gen.get("settings") or {}
+            if "template" in settings:
+                eff_tpl = settings["template"]
+            else:
+                raw_tpl = gen.get("template") or "gen_video"
+                eff_tpl = (templates.template_for(doc, shot, catalog) if raw_tpl == "gen_video" else raw_tpl) or raw_tpl
+            tpl_entry = templates.resolve(catalog, eff_tpl) if catalog else None
+            clear_refs = not bool(tpl_entry and tpl_entry.get("requires_image_refs"))
+            results = production.apply([{"op": "promote_previs_keyframe", "shot": shot_id, "slot": slot, "replace": replace, "clear_refs": clear_refs}], by="user")
+        return {"shot": shot_id, "slot": slot, "result": results[0], "doc": production.snapshot()}
 
 
 def _safe_name(filename: str, tag: str) -> str:

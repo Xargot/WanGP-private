@@ -1,7 +1,7 @@
 // Copyright (c) 2026 DeepBeepMeep - part of WanGP, WanGP Community License 2.0 (see LICENSE.txt)
 // Shot inspector: watch and compare takes, judge them, and edit everything the director will use.
 import { COMPARE_SEEK, bindCompareSeek } from './ui.js';
-import { askForFix } from './fix.js';
+import { askForFix, askForPromptFix } from './fix.js';
 import { state, actions } from './app.js';
 import { api } from './api.js';
 import { icon, esc, art, fieldSaver, formatDuration, toast, promptDialog, menu, confirmDialog, shotRefs, shotText, availability, pickFiles } from './ui.js';
@@ -95,6 +95,7 @@ export function mountInspector(root) {
       ${take ? `<div class="verdict-row">
           ${shootButtons}
           <button class="btn ${drafts && take?.tier === 'draft' ? '' : 'primary'}" id="i-fix" ${availability(actions.directorBlocked(), 'Say what is wrong or what should change: the showrunner fixes this shot and keeps the rest')}>${icon('director')} Fix…</button>
+          ${shot.generation?.template === 'draw_svg' ? '' : `<button class="btn" id="i-fix-prompt" ${availability(shot.locked ? 'Locked: unlock this shot to rewrite its prompt.' : actions.directorBlocked(), 'Clear this shot\'s current prompt and have the showrunner write a brand-new one from your description (no render yet)')}>${icon('wand')} Fix prompt…</button>`}
           ${doc.brief.review_before_edit ? `<button class="btn reject ${shot.status === 'rejected' && verdict?.by === 'user' ? 'active' : ''}" id="i-reject" title="Mark the take for a redo, with a note for the showrunner, and carry on reviewing">${icon('x')} Redo…</button>` : ''}
           ${take.settings && Object.keys(take.settings).length ? `<button class="btn" id="i-rerun" ${availability(rendering ? 'This shot is rendering: wait for its take.' : '', 'Another take now, with the same prompt and pictures and a new seed, without the showrunner: nobody is told what was wrong. To say it, use Fix.')}>${icon('refresh')} Render again</button>` : ''}</div>
         ${[verdict, verdict?.by === 'user' && take.showrunner_verdict].filter(Boolean).map(item => `<div class="verdict-note ${item.ok ? 'ok' : 'bad'}">${icon(item.ok ? 'check' : 'alert')}<span><b>${item.by === 'user' ? 'You' : 'Showrunner'}:</b> ${shotRefs(item.note || (item.by === 'user' ? (item.ok ? 'Approved.' : 'Marked for a redo.') : item.ok ? 'Good take.' : 'Needs a retry.'), doc.shots, doc.cast)}</span></div>`).join('')}
@@ -110,7 +111,8 @@ export function mountInspector(root) {
         ${doc.brief.voices_from_model && !['music_video', 'story'].includes(doc.brief.kind) && (shot.dialogue || []).length && !(settings.audio_guide && !shot.audio_slice) ? `<label class="row muted" style="font-size:12.5px;cursor:pointer;gap:10px" title="After each take, the shot starts just before its first line and ends just before any word the model adds after its last line. Turn it off for a shot that should run on."><span class="toggle ${shot.cut_extra_words !== false ? 'on' : ''}" id="i-cut-words"></span>Cut words that are not in these lines</label>` : ''}</div>
       ${remake || shot.generation?.template === 'draw_svg' ? '' : ownAudioField(shot)}
       <details class="details" id="i-prompt-box" ${promptOpen ? 'open' : ''}><summary>${icon('chevron')} Prompt <span class="muted" id="i-count" style="font-weight:500">${remake ? 'what the model reads' : 'made from what happens, the camera and the cast'} · ${(settings.prompt || '').length} chars</span></summary>
-        <textarea class="textarea" id="i-prompt" rows="6" style="margin-top:8px" placeholder="The showrunner writes the full generation prompt here. Render now makes one from what you wrote above.">${esc(settings.prompt || '')}</textarea></details>
+        ${shot.generation?.template === 'draw_svg' ? '' : `<div class="row" style="margin-top:8px;justify-content:flex-end"><button class="btn small" id="i-fix-prompt-inline" ${availability(shot.locked ? 'Locked: unlock this shot to rewrite its prompt.' : actions.directorBlocked(), 'Clear the current prompt and generate a new one from your description')}>${icon('wand')} Fix prompt…</button></div>`}
+        <textarea class="textarea" id="i-prompt" rows="6" style="margin-top:6px" placeholder="The showrunner writes the full generation prompt here. Render now makes one from what you wrote above.">${esc(settings.prompt || '')}</textarea></details>
       <div class="insp-grid">
         <div class="field"${notForRemake}><div class="label">${icon('clock')} Duration ${take?.duration_s ? `<span class="muted" style="text-transform:none;letter-spacing:0;font-weight:500" title="What the edit plays of this shot's video">plays ${(segments(doc, actions.take).find(item => item.shot.id === shot.id)?.duration ?? 0).toFixed(1)} s of ${take.duration_s.toFixed(1)} s</span>` : ''}</div><input class="input" id="i-duration" type="number" min="0.5" max="60" step="0.1" value="${shot.duration_s ?? ''}"></div>
         <div class="field"><div class="label">${icon('layers')} Section</div><input class="input" id="i-section" list="i-sections" value="${esc(shot.section)}"><datalist id="i-sections">${sections.map(name => `<option value="${esc(name)}">`).join('')}</datalist></div>
@@ -133,7 +135,7 @@ export function mountInspector(root) {
       ${take?.kind === 'video' ? speedField(shot, doc) : ''}
       ${take?.kind === 'video' && take.has_audio ? soundField(shot, take, doc) : ''}
       <div class="field"><div class="label">${icon('note')} Notes for the showrunner</div><textarea class="textarea" id="i-notes" rows="2" placeholder="Anything to keep in mind for this shot…">${esc(shot.notes)}</textarea></div>
-      ${take ? '' : `<div class="row"><button class="btn grow" id="i-ask">${icon('director')} Ask the showrunner</button><button class="btn grow" id="i-reshoot" ${availability(actions.directorBlocked())}>${icon('refresh')} Fix…</button></div>`}
+      ${take ? '' : `<div class="row"><button class="btn grow" id="i-ask">${icon('director')} Ask the showrunner</button>${shot.generation?.template === 'draw_svg' ? '' : `<button class="btn grow" id="i-fix-prompt" ${availability(shot.locked ? 'Locked: unlock this shot to rewrite its prompt.' : actions.directorBlocked())}>${icon('wand')} Fix prompt…</button>`}<button class="btn grow" id="i-reshoot" ${availability(actions.directorBlocked())}>${icon('refresh')} Fix…</button></div>`}
       <details class="details"><summary>${icon('chevron')} Generation settings · ${esc(templateLabel(shot.generation?.template))}</summary>
         <div class="col" style="margin-top:10px"><input class="input mono" id="i-template" value="${esc(shot.generation?.template || 'gen_video')}">
         <textarea class="textarea json" id="i-settings" spellcheck="false">${esc(JSON.stringify(settings, null, 2))}</textarea><div class="muted" style="font-size:12px">JSON merged into the shot's settings when you leave the field.</div></div></details>
@@ -163,7 +165,7 @@ export function mountInspector(root) {
     const members = doc.cast.filter(member => shot.cast.includes(member.id) && member.images?.length);
     const pins = shot.cast_photo_pins || {};
     if (!members.length && !Object.keys(pins).length) return '';
-    let index = 0;
+    let index = shot.continues ? 1 : 0;
     return `<details class="details" id="i-cast-pins"${Object.keys(pins).length ? ' open' : ''}>
       <summary>${icon('image')} Reference photos</summary>
       <p class="muted">Check the exact pictures to use. Clear all checks to return to the shot’s normal reference settings.</p>
@@ -171,13 +173,13 @@ export function mountInspector(root) {
         ${member.images.map((path, position) => {
           const checked = pins[member.id]?.includes(path);
           const role = (member.photo_roles?.[path] || `Photo ${position + 1}`).replaceAll('_', ' ');
-          return `<label><img src="${actions.file(path)}" alt="" loading="lazy"><span><input type="checkbox" data-cast-id="${esc(member.id)}" data-photo="${esc(path)}"${checked ? ' checked' : ''}${shot.locked ? ' disabled' : ''}> ${checked ? `Picture ${++index} · ` : ''}${esc(role)}</span></label>`;
+          return `<label><img src="${actions.file(path)}" alt="" loading="lazy" decoding="async"><span><input type="checkbox" data-cast-id="${esc(member.id)}" data-photo="${esc(path)}"${checked ? ' checked' : ''}${shot.locked ? ' disabled' : ''}> ${checked ? `Picture ${++index} · ` : ''}${esc(role)}</span></label>`;
         }).join('')}</div></div>`).join('')}
       ${Object.keys(pins).length && !shot.locked ? '<button class="btn small" id="i-clear-cast-pins">Clear pinned photos</button>' : ''}
     </details>`;
   }
 
-  const thumb = (path, label) => `<button type="button" class="painted-thumb" data-view="${esc(path)}" data-name="${esc(label)}" title="Look at it closely"><img src="${actions.file(path)}" alt="" loading="lazy" draggable="false"><span>${label}</span></button>`;
+  const thumb = (path, label) => `<button type="button" class="painted-thumb" data-view="${esc(path)}" data-name="${esc(label)}" title="Look at it closely"><img src="${actions.file(path)}" alt="" loading="lazy" decoding="async" draggable="false"><span>${label}</span></button>`;
 
   // How the shot starts and ends: from its prompt, on a picture, on a frame of another shot, or going on from the shot before it. A click on either opens its choices.
   function endsField(shot, doc) {
@@ -187,7 +189,7 @@ export function mountInspector(root) {
       const picture = first(settings[which === 'start' ? 'image_start' : 'image_end']), link = shot[which === 'start' ? 'start_from' : 'end_on'], before = neighbour(doc, shot, -1);
       const [art, text] = which === 'start' && shot.continues ? [icon('transition'), before ? `Goes on from shot ${shotName(doc, before.id)}` : 'Goes on from the shot before it']
         : link ? [icon('image'), `${link.at === 'end' ? 'Last' : 'First'} frame of shot ${shotName(doc, link.shot)}`]
-        : picture ? [`<img src="${actions.file(picture)}" alt="" loading="lazy" draggable="false">`, 'A picture']
+        : picture ? [`<img src="${actions.file(picture)}" alt="" loading="lazy" decoding="async" draggable="false">`, 'A picture']
         : [icon('sparkles'), which === 'start' ? 'As the prompt and references make it' : 'Wherever the shot goes'];
       return `<button type="button" class="end-pick" data-end="${which}" title="How this shot ${which}s: click to change"><span class="end-art">${art}</span><span class="end-text"><b>${which === 'start' ? 'Starts' : 'Ends'}</b>${esc(text)}</span></button>`;
     };
@@ -422,6 +424,8 @@ export function mountInspector(root) {
     }
     root.querySelector('#i-render')?.addEventListener('click', () => renderNow([id]));
     root.querySelector('#i-fix')?.addEventListener('click', () => askForFix([id]));
+    root.querySelector('#i-fix-prompt')?.addEventListener('click', () => askForPromptFix(id));
+    root.querySelector('#i-fix-prompt-inline')?.addEventListener('click', () => askForPromptFix(id));
     if (root.querySelector('#i-reshoot')) root.querySelector('#i-reshoot').onclick = () => askForFix([id]);
     if (root.querySelector('#i-ask')) root.querySelector('#i-ask').onclick = async () => {
       const text = await promptDialog({ title: `Note for the showrunner about "${shot.title || id}"`, placeholder: 'Make it a slow push-in and keep her red coat…', multiline: true, ok: 'Send' });

@@ -8,7 +8,7 @@ import { toShoot, shootTime } from './storyboard.js';
 import { askForFix } from './fix.js';
 
 const MAX_STEPS = 60;  // shown at once in a long task
-const TASK_LABEL = { plan: 'Planning the production', shoot: 'Shooting', reshoot: 'Fixing', assemble: 'Assembling the edit', review: 'Reviewing in depth', continue: 'Continuing', message: 'Working on your note' };
+const TASK_LABEL = { plan: 'Planning the production', shoot: 'Shooting', reshoot: 'Fixing', rewrite_prompt: 'Rewriting prompt', assemble: 'Assembling the edit', review: 'Reviewing in depth', continue: 'Continuing', message: 'Working on your note' };
 
 export function mountDirector(root) {
   root.innerHTML = `<div class="director"><div id="d-banner"></div><div class="dir-feed" id="d-feed"></div>
@@ -53,8 +53,16 @@ export function mountDirector(root) {
   function paused() { return !state.live.running && state.doc?.director.state === 'paused'; }
   // The shots a message is about: those selected on the board or the timeline, shown above the input, unless the user took them off.
   function about() {
+    if (state.view === 'director' && state.directorScope?.shot_id) {
+      return state.directorScope.shot_id === ignored ? [] : [state.directorScope.shot_id];
+    }
     const ids = ['storyboard', 'timeline'].includes(state.view) ? [...state.selection] : [];
     return ids.join(',') === ignored ? [] : ids;
+  }
+  function activeScope() {
+    if (state.view !== 'director' || !state.directorScope) return null;
+    const key = [state.directorScope.level, state.directorScope.scene_id, state.directorScope.shot_id, state.directorScope.beat_id].join(':');
+    return key === ignored ? null : state.directorScope;
   }
 
   function renderBanner() {
@@ -96,11 +104,24 @@ export function mountDirector(root) {
       if (['cancelled', 'error', 'interrupted'].includes(doc.director.last?.status)) items.push(['continue', 'play', 'Continue', '', blocked]);
     }
     write(root.querySelector('#d-actions'), items.map(([task, iconName, label, title, reason]) => `<button class="chip clickable ${task === 'stop' ? 'danger' : ''}" data-task="${task}" ${availability(reason, title)}>${icon(iconName)}${label}</button>`).join(''));
+    const scope = activeScope();
     const shots = about(), numbers = shots.map(id => doc.shots.findIndex(shot => shot.id === id) + 1).filter(Boolean);
-    write(root.querySelector('#d-context'), numbers.length ? `<span class="chip context" title="Your message is about the selected shots">${icon('target')}About shot${numbers.length > 1 ? 's' : ''} ${numbers.join(', ')}<button class="context-x" id="d-context-x" title="Send without the selected shots">${icon('x')}</button></span>` : '');
+    let contextChip = '';
+    if (scope) {
+      const parts = [scope.level === 'beat' ? `Beat ${scope.beat_id}` : scope.level === 'scene' ? `Scene ${scope.scene_id}` : scope.level === 'shot' ? `Shot ${scope.shot_id}` : 'Director scope'];
+      if (scope.level === 'beat' && scope.shot_id) parts.unshift(`Shot ${scope.shot_id}`);
+      contextChip = `<span class="chip context" title="Scoped Director Mode context">${icon('target')}${esc(parts.join(' · '))}<button class="context-x" id="d-context-x" title="Clear scope for next message">${icon('x')}</button></span>`;
+    } else if (numbers.length) {
+      contextChip = `<span class="chip context" title="Your message is about the selected shots">${icon('target')}About shot${numbers.length > 1 ? 's' : ''} ${numbers.join(', ')}<button class="context-x" id="d-context-x" title="Send without the selected shots">${icon('x')}</button></span>`;
+    }
+    write(root.querySelector('#d-context'), contextChip);
   }
   root.querySelector('#d-context').addEventListener('click', event => {
-    if (event.target.closest('#d-context-x')) { ignored = about().join(','); renderActions(); }
+    if (event.target.closest('#d-context-x')) {
+      const scope = activeScope();
+      ignored = scope ? [scope.level, scope.scene_id, scope.shot_id, scope.beat_id].join(':') : about().join(',');
+      renderActions();
+    }
   });
   root.querySelector('#d-actions').addEventListener('click', event => {
     const task = event.target.closest('[data-task]')?.dataset.task;
@@ -182,15 +203,16 @@ export function mountDirector(root) {
   function send(later = false) {
     const text = input.value.trim();
     if (!text) return;
+    const scope = activeScope();
     const selected = about();
     const full = selected.length ? `About ${selected.join(", ")}: ${text}` : text;  // shown as "About shot 2, shot 3: …"
     input.value = '';
-    ignored = selected.join(',');  // a selection is about one message: selecting again brings the chip back
+    ignored = scope ? [scope.level, scope.scene_id, scope.shot_id, scope.beat_id].join(':') : selected.join(',');
     autosize();
     if (later && (working() || paused())) actions.queue(full);
     else if (working()) actions.steer(full);
     else if (paused()) actions.resume(full);
-    else actions.direct('message', full, selected);
+    else actions.direct('message', full, selected, { scope });
   }
   function autosize() { input.style.height = 'auto'; if (input.value) input.style.height = `${Math.min(140, input.scrollHeight)}px`; }  // empty: one line, whatever the width of its placeholder
   input.addEventListener('input', autosize);

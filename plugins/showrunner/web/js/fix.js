@@ -97,3 +97,53 @@ export function askForFix(ids, time = null, insertAfter, text = '') {
   strip.querySelector('.fix-shot.on')?.scrollIntoView({ inline: 'center', block: 'nearest' });
   note.focus();
 }
+
+export function askForPromptFix(shotId) {
+  const doc = state.doc, shot = doc?.shots.find(item => item.id === shotId);
+  if (!shot || shot.generation?.template === 'draw_svg') return;
+  const index = doc.shots.indexOf(shot);
+  const settings = shot.generation?.settings || {};
+  const anchored = !!(settings.image_start || settings.image_end || shot.start_from || shot.end_on);
+  const allowLipSync = !['story', 'remake'].includes(doc.brief.kind);
+  const back = h(`<div class="modal-back"><div class="modal fix-dialog" role="dialog" aria-modal="true">
+    <h3>Fix prompt — Shot ${index + 1}${shot.title ? `: ${esc(shot.title)}` : ''}</h3>
+    <div class="fix-shots">
+      <div class="fix-shot on" style="cursor:default">
+        ${shotPoster(shot) ? `<img src="${shotPoster(shot)}" alt="" decoding="async">` : '<div class="fix-empty"></div>'}
+        <span>${index + 1}. ${esc(shot.title || 'Untitled')}</span>
+      </div>
+    </div>
+    <textarea class="textarea" rows="4" placeholder="Describe what should happen in this shot (camera framing, action, expressions, mood)…"></textarea>
+    ${allowLipSync ? '<label class="fix-keep" title="Forces synchronized lip-sync wording into the new prompt and binds the shot to its song/audio slice when rendering"><input type="checkbox" id="fp-lipsync"> Force lip sync to audio</label>' : ''}
+    <p class="fix-hint"></p>
+    <div class="actions"><button class="btn ghost" data-cancel>Cancel</button><button class="btn primary" data-send disabled>Clear &amp; rewrite prompt</button></div>
+  </div></div>`);
+  const note = back.querySelector('textarea'), send = back.querySelector('[data-send]'), lipSync = back.querySelector('#fp-lipsync'), hint = back.querySelector('.fix-hint');
+  const close = () => back.remove();
+  const refresh = () => {
+    send.disabled = !note.value.trim() || !!shot.locked;
+    const base = anchored
+      ? 'Clears the current prompt and asks the Showrunner AI to write a fresh prompt for your anchored start/end frame(s) without studio <Picture N> tags.'
+      : 'Clears the current prompt and asks the Showrunner AI to write a brand-new prompt from your description.';
+    hint.textContent = `${base}${lipSync?.checked ? ' Enforces synchronized lip sync to the shot\'s audio.' : ''} Does not render yet.`;
+  };
+  const submit = () => {
+    if (send.disabled) return;
+    const text = note.value.trim(), forceLipSync = !!lipSync?.checked;
+    close();
+    actions.direct('rewrite_prompt', text, [shot.id], { show: true, newVersion: false, lipSync: forceLipSync });
+  };
+  back.addEventListener('click', event => {
+    if (event.target === back || event.target.closest('[data-cancel]')) return close();
+    if (event.target.closest('[data-send]')) return submit();
+  });
+  back.addEventListener('keydown', event => {
+    if (event.key === 'Escape') { event.stopPropagation(); close(); }
+    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) submit();
+  });
+  note.addEventListener('input', refresh);
+  lipSync?.addEventListener('change', refresh);
+  refresh();
+  document.getElementById('overlay-root').append(back);
+  note.focus();
+}

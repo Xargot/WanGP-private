@@ -38,15 +38,85 @@ export function segments(doc, take) {
   return result;
 }
 
+function cameraTransform(shot, localTime, duration) {
+  const cams = shot.camera_track || [];
+  const active = cams.find(c => localTime >= (+c.start_s || 0) - 0.02 && localTime <= (+c.end_s || duration) + 0.02) || cams[0];
+  const move = `${active?.movement || ''} ${active?.framing || ''} ${shot.camera || ''}`.toLowerCase().replace(/_/g, ' ');
+  const segStart = active ? (+active.start_s || 0) : 0;
+  const segDur = Math.max(0.1, active ? ((+active.end_s || duration) - segStart) : Math.max(0.1, duration));
+  const t = Math.max(0, Math.min(1, (localTime - segStart) / segDur));
+  let scale = 1, tx = 0, ty = 0;
+  if (/\b(zoom[\s-]?in|push[\s-]?in|dolly[\s-]?in|creep[\s-]?in)\b/.test(move)) scale = 1 + 0.1 * t;
+  else if (/\b(zoom[\s-]?out|pull[\s-]?back|pull[\s-]?out|dolly[\s-]?out)\b/.test(move)) scale = 1.1 - 0.1 * t;
+  if (/\b(pan[\s-]?left|track[\s-]?left|truck[\s-]?left)\b/.test(move)) { scale = Math.max(scale, 1.08); tx = 3.5 - 7 * t; }
+  else if (/\b(pan[\s-]?right|track[\s-]?right|truck[\s-]?right)\b/.test(move)) { scale = Math.max(scale, 1.08); tx = -3.5 + 7 * t; }
+  if (/\b(tilt[\s-]?up|crane[\s-]?up|pedestal[\s-]?up)\b/.test(move)) { scale = Math.max(scale, 1.08); ty = 3.5 - 7 * t; }
+  else if (/\b(tilt[\s-]?down|crane[\s-]?down|pedestal[\s-]?down)\b/.test(move)) { scale = Math.max(scale, 1.08); ty = -3.5 + 7 * t; }
+  if (/\b(handheld|shake|shaky)\b/.test(move)) { scale = Math.max(scale, 1.05); tx += Math.sin(localTime * 9) * 0.9; ty += Math.cos(localTime * 7.3) * 0.7; }
+  if (scale === 1 && tx === 0 && ty === 0) return '';
+  return `translate(${tx.toFixed(2)}%, ${ty.toFixed(2)}%) scale(${scale.toFixed(4)})`;
+}
+
+function blockingCardSvg(shot, environments, cast) {
+  const envId = shot.start_state?.environment_id;
+  const env = (environments || []).find(e => e.id === envId);
+  const cam = (shot.camera_track || [])[0];
+  const camText = cam ? `${cam.framing || ''} ${cam.movement || ''}`.trim() : (shot.camera || 'Framing TBD');
+  const seenIds = new Set();
+  const castNames = [];
+  const addSubj = raw => {
+    const id = String(raw || '').trim();
+    if (!id || seenIds.has(id)) return;
+    seenIds.add(id);
+    castNames.push((cast || []).find(c => c.id === id)?.name || id);
+  };
+  (shot.cast || []).forEach(addSubj);
+  (shot.actions || []).forEach(a => addSubj(a.subject));
+  Object.keys(shot.start_state?.characters || {}).forEach(addSubj);
+  const firstAct = (shot.actions || [])[0];
+  const rawSummary = (shot.intent || firstAct?.action || shot.generation?.settings?.prompt || '').trim();
+  const line1 = rawSummary.slice(0, 68);
+  const line2 = rawSummary.length > 68 ? rawSummary.slice(68, 132) + (rawSummary.length > 132 ? '…' : '') : '';
+  const figures = castNames.slice(0, 4).map((name, i, arr) => {
+    const cx = Math.round(((i + 1) / (arr.length + 1)) * 640);
+    return `<g opacity="0.88"><circle cx="${cx}" cy="138" r="20" fill="rgba(255,255,255,0.22)" stroke="rgba(255,255,255,0.65)" stroke-width="2"/><path d="M ${cx - 30} 210 C ${cx - 26} 168, ${cx + 26} 168, ${cx + 30} 210 Z" fill="rgba(255,255,255,0.18)" stroke="rgba(255,255,255,0.6)" stroke-width="2"/><text x="${cx}" y="230" text-anchor="middle" fill="#fff" font-size="13" font-family="system-ui,sans-serif" font-weight="600">${esc(name.slice(0, 16))}</text></g>`;
+  }).join('');
+  const centerText = `<text x="320" y="164" text-anchor="middle" fill="rgba(255,255,255,0.9)" font-size="15" font-weight="600" font-family="system-ui,sans-serif">${esc(line1 || (shot.title || 'Blocking frame'))}</text>`
+    + (line2 ? `<text x="320" y="188" text-anchor="middle" fill="rgba(255,255,255,0.72)" font-size="13" font-family="system-ui,sans-serif">${esc(line2)}</text>` : '');
+  const captionAboveHud = figures && line1
+    ? `<text x="40" y="264" fill="rgba(255,255,255,0.85)" font-size="12.5" font-family="system-ui,sans-serif">${esc(line1)}</text>`
+    : '';
+  return `<svg viewBox="0 0 640 360" preserveAspectRatio="xMidYMid meet" style="position:absolute;inset:0;width:100%;height:100%">
+    <rect x="24" y="16" width="592" height="328" rx="10" fill="rgba(10,12,18,0.52)" stroke="rgba(255,255,255,0.28)" stroke-dasharray="6 4"/>
+    <line x1="221" y1="16" x2="221" y2="344" stroke="rgba(255,255,255,0.09)"/>
+    <line x1="419" y1="16" x2="419" y2="344" stroke="rgba(255,255,255,0.09)"/>
+    <line x1="24" y1="125" x2="616" y2="125" stroke="rgba(255,255,255,0.09)"/>
+    <line x1="24" y1="235" x2="616" y2="235" stroke="rgba(255,255,255,0.09)"/>
+    <text x="40" y="44" fill="rgba(255,255,255,0.95)" font-size="16" font-weight="700" font-family="system-ui,sans-serif">${esc((shot.title || shot.id).slice(0, 46))}</text>
+    <text x="600" y="44" text-anchor="end" fill="rgba(56,225,208,0.95)" font-size="12" font-family="monospace">${esc(shot.id)} · ${Number(shot.duration_s || 4).toFixed(1)}s</text>
+    <text x="40" y="66" fill="rgba(255,255,255,0.72)" font-size="12" font-family="system-ui,sans-serif">${esc(`Camera: ${camText}${env ? ` · Set: ${env.name || env.id}` : ''}`.slice(0, 82))}</text>
+    ${figures || centerText}
+    ${captionAboveHud}
+  </svg>`;
+}
+
 export class Sequencer {
-  constructor(stage, { songUrl, songOffset = 0, songMode = 'song', fileUrl, onTime, onSegment }) {
+  constructor(stage, { songUrl, songOffset = 0, songMode = 'song', fileUrl, onTime, onSegment, animaticOnly = false, showBeatHud = true, environments = [], cast = [] }) {
     this.stage = stage;
     this.fileUrl = fileUrl;
     this.onTime = onTime;
     this.onSegment = onSegment;
     this.songMode = songMode;
     this.songOffset = songOffset;
+    this.animaticOnly = !!animaticOnly;
+    this.showBeatHud = showBeatHud !== false;
+    this.environments = environments || [];
+    this.cast = cast || [];
     this.layers = [this.layer(), this.layer()];
+    this.hud = document.createElement('div');
+    this.hud.className = 'animatic-hud';
+    this.hud.style.display = 'none';
+    this.stage.append(this.hud);
     this.audio = songUrl ? Object.assign(new Audio(songUrl), { preload: 'auto' }) : null;
     this.time = 0;
     this.playing = false;
@@ -56,6 +126,22 @@ export class Sequencer {
     this.context = null;
     this.current = -1;
     this.frame = null;
+  }
+
+  setContext({ environments, cast, showBeatHud, animaticOnly, render = true } = {}) {
+    let visualChanged = false;
+    if (environments !== undefined && environments !== this.environments) { this.environments = environments || []; visualChanged = true; }
+    if (cast !== undefined && cast !== this.cast) { this.cast = cast || []; visualChanged = true; }
+    if (animaticOnly !== undefined && !!animaticOnly !== this.animaticOnly) { this.animaticOnly = !!animaticOnly; visualChanged = true; }
+    if (showBeatHud !== undefined) this.showBeatHud = !!showBeatHud;
+    if (visualChanged) this.layers.forEach(layer => { layer.segment = -1; });
+    if (!render) return;
+    if (visualChanged) this.render();
+    else {
+      const seg = this.segs[this.indexAt(this.time)];
+      if (seg) this.updateHud(seg, this.time);
+      else if (this.hud) this.hud.style.display = 'none';
+    }
   }
 
   setTracks(tracks) {
@@ -115,10 +201,42 @@ export class Sequencer {
 
   layer() {
     const element = document.createElement('div');
-    element.style.cssText = 'position:absolute;inset:0;opacity:0;transition:none';
-    element.innerHTML = '<video playsinline preload="auto" style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain"></video><img alt="" style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain;display:none"><div class="placeholder-frame" style="display:none"><div class="ph-art"></div><span></span></div>';
+    element.style.cssText = 'position:absolute;inset:0;opacity:0;transition:none;overflow:hidden';
+    element.innerHTML = '<video playsinline preload="auto" style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain"></video>'
+      + '<div class="animatic-media" style="position:absolute;inset:0;display:none;will-change:transform">'
+      + '<img class="animatic-img" alt="" style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain">'
+      + '<img class="animatic-end" alt="" style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain;opacity:0;display:none">'
+      + '</div>'
+      + '<div class="placeholder-frame" style="display:none;position:absolute;inset:0;overflow:hidden"><div class="ph-art"></div><div class="blocking-svg" style="position:absolute;inset:0"></div></div>';
     this.stage.append(element);
-    return { element, video: element.querySelector('video'), image: element.querySelector('img'), card: element.querySelector('.placeholder-frame'), segment: -1 };
+    return {
+      element,
+      video: element.querySelector('video'),
+      mediaWrap: element.querySelector('.animatic-media'),
+      image: element.querySelector('.animatic-img'),
+      endImage: element.querySelector('.animatic-end'),
+      card: element.querySelector('.placeholder-frame'),
+      blockingSvg: element.querySelector('.blocking-svg'),
+      segment: -1,
+      hasEndFade: false,
+      animatic: false,
+    };
+  }
+
+  _previsVisual(shot) {
+    const previs = shot.previs || {};
+    const startKf = previs.start_keyframe?.path || null;
+    const endKf = previs.end_keyframe?.path || null;
+    const board = previs.storyboard?.path || null;
+    const startPic = Array.isArray(shot.generation?.settings?.image_start) ? shot.generation.settings.image_start[0] : (shot.generation?.settings?.image_start || null);
+    const envId = shot.start_state?.environment_id;
+    const envRef = envId ? (this.environments.find(e => e.id === envId)?.references?.[0] || null) : null;
+    if (startKf) return { primary: startKf, end: endKf, source: endKf ? 'Keyframes' : 'Start keyframe' };
+    if (board) return { primary: board, end: null, source: 'Storyboard' };
+    if (endKf) return { primary: endKf, end: null, source: 'End keyframe' };
+    if (startPic) return { primary: startPic, end: null, source: 'Start picture' };
+    if (envRef) return { primary: envRef, end: null, source: 'Environment ref' };
+    return { primary: null, end: null, source: 'Blocking card' };
   }
 
   setSegments(segs) {
@@ -139,21 +257,72 @@ export class Sequencer {
     layer.segment = index;
     const seg = this.segs[index];
     if (!seg) return;
-    const kind = seg.take?.kind || 'planned';
-    layer.video.style.display = kind === 'video' ? '' : 'none';
-    layer.image.style.display = kind === 'image' ? '' : 'none';
-    layer.card.style.display = kind === 'planned' ? '' : 'none';
+    const kind = this.animaticOnly ? 'planned' : (seg.take?.kind || 'planned');
+    layer.hasEndFade = false;
+    layer.animatic = kind === 'planned';
+    layer.mediaWrap.style.transform = '';
+    layer.card.style.transform = '';
     if (kind === 'video') {
+      layer.video.style.display = '';
+      layer.mediaWrap.style.display = 'none';
+      layer.card.style.display = 'none';
       const url = this.fileUrl(seg.take.path);
       if (layer.video.dataset.src !== url) { layer.video.src = url; layer.video.dataset.src = url; }
       layer.video.muted = this.muted(seg) || !this.playing;
       try { layer.video.currentTime = seg.srcIn; } catch { /* metadata not loaded yet */ }
     } else if (kind === 'image') {
+      if (!layer.video.paused) layer.video.pause();
+      layer.video.style.display = 'none';
+      layer.mediaWrap.style.display = '';
+      layer.card.style.display = 'none';
       layer.image.src = this.fileUrl(seg.take.path);
+      layer.endImage.style.display = 'none';
     } else {
-      layer.card.querySelector('.ph-art').setAttribute('style', art(seg.shot.id + seg.shot.section, seg.shot.intent));
-      layer.card.querySelector('span').innerHTML = `<b>${esc(seg.shot.title || seg.shot.id)}</b><br><span style="opacity:.8">${esc(seg.shot.intent || seg.shot.generation?.settings?.prompt || 'Not shot yet')}</span>`;
+      if (!layer.video.paused) layer.video.pause();
+      layer.video.style.display = 'none';
+      const vis = this._previsVisual(seg.shot);
+      if (vis.primary) {
+        layer.mediaWrap.style.display = '';
+        layer.card.style.display = 'none';
+        layer.image.src = this.fileUrl(vis.primary);
+        if (vis.end) {
+          layer.endImage.src = this.fileUrl(vis.end);
+          layer.endImage.style.display = '';
+          layer.endImage.style.opacity = '0';
+          layer.hasEndFade = true;
+        } else {
+          layer.endImage.style.display = 'none';
+        }
+      } else {
+        layer.mediaWrap.style.display = 'none';
+        layer.card.style.display = '';
+        layer.card.querySelector('.ph-art').setAttribute('style', art(seg.shot.id + seg.shot.section, seg.shot.intent));
+        layer.blockingSvg.innerHTML = blockingCardSvg(seg.shot, this.environments, this.cast);
+      }
     }
+  }
+
+  updateHud(seg, time) {
+    if (!this.hud) return;
+    const shot = seg.shot;
+    const hasTracks = (shot.actions?.length || shot.camera_track?.length || shot.expression_track?.length || shot.audio_track?.length);
+    if (!this.showBeatHud || (!this.animaticOnly && !hasTracks)) {
+      this.hud.style.display = 'none';
+      return;
+    }
+    const local = Math.max(0, time - seg.start);
+    const inWin = b => local >= (+b.start_s || 0) - 0.02 && local <= (+b.end_s || seg.duration) + 0.02;
+    const acts = (shot.actions || []).filter(inWin).map(a => `${a.subject ? `${a.subject}: ` : ''}${a.action || ''}${a.target_pose ? ` → ${a.target_pose}` : ''}`).filter(Boolean);
+    const cams = (shot.camera_track || []).filter(inWin).map(c => `${c.framing || ''} ${c.movement || ''}`.trim()).filter(Boolean);
+    const exprs = (shot.expression_track || []).filter(inWin).map(e => `${e.subject ? `${e.subject}: ` : ''}${e.expression || ''}`).filter(Boolean);
+    const auds = (shot.audio_track || []).filter(inWin).map(a => `[${a.kind || 'audio'}] ${a.text || ''}`.trim()).filter(Boolean);
+    const vis = this._previsVisual(shot);
+    this.hud.style.display = '';
+    this.hud.innerHTML = `<div class="ah-top"><span><b>${esc(shot.title || shot.id)}</b> <span class="mono">${local.toFixed(1)}s / ${seg.duration.toFixed(1)}s</span></span><span class="ah-src">${esc(this.animaticOnly || !seg.take ? vis.source : 'Take')}</span></div>`
+      + (cams.length ? `<div class="ah-row ah-cam"><span>CAM</span>${esc(cams.join(' · '))}</div>` : '')
+      + (acts.length ? `<div class="ah-row ah-act"><span>ACT</span>${esc(acts.join(' · '))}</div>` : '')
+      + (exprs.length ? `<div class="ah-row ah-exp"><span>EXP</span>${esc(exprs.join(' · '))}</div>` : '')
+      + (auds.length ? `<div class="ah-row ah-aud"><span>AUD</span>${esc(auds.join(' · '))}</div>` : '');
   }
 
   render() {
@@ -161,7 +330,15 @@ export class Sequencer {
     this.syncSound(time);
     const index = this.indexAt(time);
     const seg = this.segs[index];
-    if (!seg) return;
+    if (!seg) {
+      this.layers.forEach(layer => {
+        layer.element.style.opacity = '0';
+        if (!layer.video.paused) layer.video.pause();
+      });
+      if (this.hud) this.hud.style.display = 'none';
+      this.current = -1;
+      return;
+    }
     const next = this.segs[index + 1];
     const [front, back] = this.layers[0].segment === index ? this.layers : this.layers[1].segment === index ? [this.layers[1], this.layers[0]] : this.layers;
     this.load(front, index);
@@ -187,6 +364,7 @@ export class Sequencer {
     back.element.style.zIndex = '2';
     this.sync(front, seg, time);
     if (next && backOpacity > 0) this.sync(back, next, time);
+    this.updateHud(seg, time);
     if (index !== this.current) {
       this.current = index;
       this.onSegment?.(seg, index);
@@ -194,7 +372,21 @@ export class Sequencer {
   }
 
   sync(layer, seg, time) {
-    if (layer.video.style.display === 'none') return;
+    if (layer.video.style.display === 'none') {
+      if (layer.animatic) {
+        const local = Math.max(0, time - seg.start);
+        const tf = cameraTransform(seg.shot, local, seg.duration);
+        if (layer.mediaWrap.style.display !== 'none') layer.mediaWrap.style.transform = tf;
+        else layer.card.style.transform = tf;
+        if (layer.hasEndFade) {
+          const prog = Math.max(0, Math.min(1, local / Math.max(0.1, seg.duration)));
+          // Hold start keyframe for first 25%, smoothly crossfade to end keyframe over middle 50%, hold end for final 25%
+          const fade = Math.max(0, Math.min(1, (prog - 0.25) / 0.5));
+          layer.endImage.style.opacity = fade.toFixed(3);
+        }
+      }
+      return;
+    }
     const target = seg.srcIn + Math.max(0, time - seg.start) * seg.speed;
     if (!this.playing) {
       if (Math.abs(layer.video.currentTime - target) > 0.04) { try { layer.video.currentTime = target; } catch { /* not ready */ } }
@@ -249,6 +441,7 @@ export class Sequencer {
   destroy() {
     this.pause();
     this.layers.forEach(layer => { layer.video.removeAttribute('src'); layer.video.load(); layer.element.remove(); });
+    this.hud?.remove();
     if (this.audio) { this.audio.removeAttribute('src'); this.audio.load(); }
     [...this.players.keys()].forEach(key => this.dropPlayer(key));
     this.context?.close();

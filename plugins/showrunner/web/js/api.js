@@ -40,7 +40,26 @@ export const api = {
   rates: id => call('GET', `productions/${id}/rates`),
   sizes: id => call('GET', `productions/${id}/sizes`),
   director: id => call('GET', `productions/${id}/director`),
-  direct: (id, task, message = '', shots = [], newVersion = true) => call('POST', `productions/${id}/director`, { task, message, shots, new_version: newVersion }),
+  direct: (id, task, message = '', shots = [], newVersion = true, scope = null, lipSync = false) => call('POST', `productions/${id}/director`, { task, message, shots, new_version: newVersion, ...(scope ? { scope } : {}), ...(lipSync ? { lip_sync: true } : {}) }),
+  directorValidate: (id, shot = null) => call('GET', `productions/${id}/director/validate${shot ? `?shot=${encodeURIComponent(shot)}` : ''}`),
+  directorPrompt: (id, shot) => call('GET', 'productions/' + id + '/director/prompt/' + encodeURIComponent(shot)),
+  applyDirectorPrompt: (id, shot, token) => call('POST', 'productions/' + id + '/director/prompt/' + encodeURIComponent(shot), { token }),
+  previewPackage: (id, shots = []) => call('GET', 'productions/' + id + '/director/package/preview' + (shots.length ? '?shots=' + encodeURIComponent(shots.join(',')) : '')),
+  packageStatus: id => call('GET', 'productions/' + id + '/director/package'),
+  packageAction: (id, action, data) => call('POST', 'productions/' + id + '/director/package/' + action, data),
+  directorReferences: (id, shot = null) => call('GET', `productions/${id}/director/references${shot ? `?shot=${encodeURIComponent(shot)}` : ''}`),
+  generatePrevis: (id, shot, slot = 'storyboard', prompt = '', tier = null) => call('POST', `productions/${id}/shots/${encodeURIComponent(shot)}/previs/generate`, { slot, prompt, ...(tier ? { tier } : {}) }),
+  uploadPrevis(id, shot, file, slot = 'storyboard', prompt = '') {
+    const form = new FormData();
+    form.append('file', file, file.name);
+    form.append('slot', slot);
+    if (prompt) form.append('prompt', prompt);
+    return call('POST', `productions/${id}/shots/${encodeURIComponent(shot)}/previs/upload`, form);
+  },
+  promotePrevis: (id, shot, slot, replace = false) => call('POST', `productions/${id}/shots/${encodeURIComponent(shot)}/previs/promote`, { slot, replace }),
+  previsFromShot: (id, shot, slot = 'start_keyframe', sourceShot = null, at = 'end') => call('POST', `productions/${id}/shots/${encodeURIComponent(shot)}/previs/from-shot`, { slot, ...(sourceShot ? { source_shot: sourceShot } : {}), at }),
+  acceptProposal: (id, proposalId) => call('POST', `productions/${id}/proposals/${encodeURIComponent(proposalId)}/accept`),
+  rejectProposal: (id, proposalId) => call('POST', `productions/${id}/proposals/${encodeURIComponent(proposalId)}/reject`),
   steer: (id, text) => call('POST', `productions/${id}/director/steer`, { text }),
   queue: (id, text) => call('POST', `productions/${id}/director/queue`, { text }),
   unqueue: (id, index) => call('POST', `productions/${id}/director/queue/${index}/remove`),

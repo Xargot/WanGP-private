@@ -8,11 +8,13 @@ from __future__ import annotations
 import copy
 import difflib
 import math
+import os
 import re
 import hashlib
 import json
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 SCHEMA = 1
@@ -72,7 +74,7 @@ def _photo_roles(member: dict[str, Any]) -> dict[str, str]:
             if isinstance(path, str) and isinstance(roles.get(path), str) and roles[path] in CAST_PHOTO_ROLES}
 
 
-def normalize(doc: dict[str, Any]) -> dict[str, Any]:
+def normalize(doc: dict[str, Any], *, resolve: Any = None) -> dict[str, Any]:
     """Fill the defaults of every section in place (older or hand-edited documents load the same way)."""
     brief = doc.setdefault("brief", {})
     for key, value in {"kind": "free", "text": "", "song": None, "script": "", "references": [], "duration_s": None, "aspect": "16:9", "resolution": "720p", "draft_resolution": None,
@@ -103,6 +105,10 @@ def normalize(doc: dict[str, Any]) -> dict[str, Any]:
             sequence.setdefault(key, value)
     for shot in doc.setdefault("shots", []):
         normalize_shot(shot)
+        if brief.get("song") and shot.get("audio_slice") is None and "invalid_audio_slice" not in shot:
+            bad_audio = shot.get("invalid_audio_guide")
+            if isinstance(bad_audio, dict) and _points_to_song(bad_audio, brief["song"], resolve) and (cue := _extract_audio_range(bad_audio)):
+                shot["audio_slice"] = cue
         shot["cast"] = cast_ids(doc, shot["cast"])
     edit = doc.setdefault("edit", {})
     for key, value in {"audio_mode": "song" if brief["kind"] == "music_video" else "clips", "audio_tracks": [], "subtitles": [], "overlays": [], "fps": None, "level_voices": False, "song_subtitles": False}.items():  # song_subtitles: a song cut's lyrics as a subtitle track, only on request
@@ -116,6 +122,8 @@ def normalize(doc: dict[str, Any]) -> dict[str, Any]:
     doc.setdefault("log", [])
     doc.setdefault("director", {}).setdefault("state", "idle")
     doc.setdefault("budget", {}).setdefault("gpu_seconds", 0.0)
+    from . import director_mode as _director_mode
+    _director_mode.normalize_director_fields(doc)
     if doc.get("stage") not in STAGES:
         doc["stage"] = "brief"
     doc["edit_key"] = edit_key(doc)
@@ -132,7 +140,9 @@ def normalize_shot(shot: dict[str, Any]) -> dict[str, Any]:
         shot.setdefault(key, copy.deepcopy(value))
     generation = shot["generation"]
     generation.setdefault("template", "gen_video")
-    generation.setdefault("settings", {})
+    if not isinstance(generation.get("settings"), dict):
+        generation["settings"] = {}
+    _quarantine_invalid_audio_guide(shot)
     if shot["status"] not in SHOT_STATUSES:
         shot["status"] = "planned"
     for take in shot["takes"]:
@@ -140,6 +150,8 @@ def normalize_shot(shot: dict[str, Any]) -> dict[str, Any]:
             take.setdefault(key, copy.deepcopy(value))
         # the showrunner's own verdict, kept beside the user's (takes judged before it was kept: the verdict when it is the showrunner's)
         take.setdefault("showrunner_verdict", copy.deepcopy(take["verdict"]) if (take["verdict"] or {}).get("by", "user") != "user" else None)
+    from . import director_mode as _director_mode
+    _director_mode.normalize_director_shot(shot)
     return shot_times(shot, saved=True)
 
 
@@ -186,6 +198,75 @@ def song_range_issue(shot: dict[str, Any]) -> str | None:
     return None
 
 
+def audio_guide_issue(shot: dict[str, Any]) -> str | None:
+    """Human-readable repair instructions when a saved shot holds an unreadable audio_guide."""
+    if "invalid_audio_guide" in shot:
+        return f"{shot['id']}: the saved audio_guide {shot['invalid_audio_guide']!r} is unreadable. Set a file path or media id string, or clear it."
+    return None
+
+
+def invalid_audio_guide(settings: dict[str, Any] | None) -> bool:
+    """Whether a settings dict carries a non-string audio_guide (e.g. a malformed historical take)."""
+    value = (settings or {}).get("audio_guide")
+    return value is not None and not isinstance(value, str)
+
+
+def _validate_audio_guide(settings: dict[str, Any], shot_id: str) -> None:
+    if not invalid_audio_guide(settings):
+        return
+    value = settings["audio_guide"]
+    hint = " Put song timestamps in audio_slice [start_s, end_s] or split-shot audio offsets in audio_part." if isinstance(value, dict) else ""
+    raise OperationError(f"Shot {shot_id}: audio_guide must be a file path or media id string, not {type(value).__name__}.{hint}")
+
+
+def _points_to_song(value: dict[str, Any], song: str, resolve: Any = None) -> bool:
+    if resolve is None:
+        return False
+    try:
+        song_path = resolve(song)
+        if not song_path or not os.path.isfile(song_path):
+            return False
+    except (OSError, TypeError, ValueError):
+        return False
+    for key in ("path", "file", "media", "audio", "audio_guide", "src", "url"):
+        raw = value.get(key)
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        try:
+            guide_path = resolve(raw)
+            if guide_path and os.path.isfile(guide_path) and os.path.samefile(song_path, guide_path):
+                return True
+        except (OSError, TypeError, ValueError):
+            continue
+    return False
+
+
+def _extract_audio_range(value: dict[str, Any]) -> list[float] | None:
+    for pair_key in ("audio_slice", "timestamps", "slice", "range"):
+        if pair_key in value:
+            try:
+                extracted = _time_range(value[pair_key], "audio_slice", "shot")
+                if isinstance(extracted, list) and len(extracted) == 2:
+                    return extracted
+            except OperationError:
+                pass
+    for start_key, end_key in (("start_s", "end_s"), ("start", "end"), ("start_time", "end_time"), ("in_s", "out_s"), ("begin", "end")):
+        if start_key in value and end_key in value:
+            try:
+                extracted = _time_range([value[start_key], value[end_key]], "audio_slice", "shot")
+                if isinstance(extracted, list) and len(extracted) == 2:
+                    return extracted
+            except OperationError:
+                pass
+    return None
+
+
+def _quarantine_invalid_audio_guide(shot: dict[str, Any]) -> None:
+    settings = shot["generation"]["settings"]
+    if "audio_guide" in settings and settings["audio_guide"] is not None and not isinstance(settings["audio_guide"], str):
+        shot["invalid_audio_guide"] = settings.pop("audio_guide")
+
+
 def shot_times(shot: dict[str, Any], *, saved: bool = False) -> dict[str, Any]:
     """A damaged song range is recoverable on load. New edits must supply a usable range."""
     shot["duration_s"] = _seconds(shot["duration_s"], "duration_s")
@@ -218,7 +299,18 @@ def frame_links(doc: dict[str, Any], shot: dict[str, Any]) -> dict[str, str | No
         if link := shot.get(key):
             linked.append((f"{kind}:{link['shot']}@{link['at']}", find(doc["shots"], link["shot"], "shot")))
 
+    by_id = {item["id"]: item for item in doc["shots"]}
+    for slot, role in (("start_keyframe", "image_start"), ("end_keyframe", "image_end")):
+        item = (shot.get("previs") or {}).get(slot) or {}
+        origin = item.get("source") or {}
+        saved = shot["generation"]["settings"].get(role)
+        if origin and item.get("path") and (saved == item["path"] or isinstance(saved, list) and item["path"] in saved):
+            key = f"{role}:{origin['shot']}@{origin['at']}"
+            linked.append((key, by_id.get(origin["shot"])))
+
     def used(other):
+        if other is None:
+            return None
         take = chosen_take(other)
         return None if take is None else f"{take['id']}@{_trim_of(other)[0]:g}-{_plays_until(other):g}"
     return {key: used(other) for key, other in linked}
@@ -235,7 +327,8 @@ def stale_frames(doc: dict[str, Any], shot: dict[str, Any]) -> str | None:
     changed = [key for key in now if key in made and now[key] != made[key]]
     if not changed:
         return f"{shot['id']} starts or ends differently since its take: render it again."
-    names = {"continue": "the shot it continues", "start": "the shot it starts on", "end": "the shot it ends on"}
+    names = {"continue": "the shot it continues", "start": "the shot it starts on", "end": "the shot it ends on",
+             "image_start": "the source of its start keyframe", "image_end": "the source of its end keyframe"}
     return f"{shot['id']}: " + ", ".join(f"{names[key.split(':')[0]]} ({key.split(':')[1].split('@')[0]})" for key in changed) + " changed since its take: render it again to join it."
 
 
@@ -1007,6 +1100,13 @@ def _set_shot_fields(shot: dict[str, Any], fields: dict[str, Any], by: str, revi
     unknown = set(fields) - SHOT_FIELDS
     if unknown:
         raise OperationError(f"Unknown shot fields: {', '.join(sorted(unknown))}.")
+    if "generation" in fields and fields["generation"] is not None:
+        if not isinstance(fields["generation"], dict):
+            raise OperationError(f"Shot {shot['id']}: generation must be an object.")
+        if "settings" in fields["generation"] and fields["generation"]["settings"] is not None:
+            if not isinstance(fields["generation"]["settings"], dict):
+                raise OperationError(f"Shot {shot['id']}: generation.settings must be an object.")
+            _validate_audio_guide(fields["generation"]["settings"], shot["id"])
     changed = []
     if "audio_part" not in fields and ((fields.get("generation") or {}).get("settings") or {}).get("audio_guide", shot["generation"].get("settings", {}).get("audio_guide")) \
             != shot["generation"].get("settings", {}).get("audio_guide"):  # other audio is played whole
@@ -1016,8 +1116,11 @@ def _set_shot_fields(shot: dict[str, Any], fields: dict[str, Any], by: str, revi
             generation = shot["generation"]
             value = dict(value or {})
             if "settings" in value:  # merged; a null value removes the setting
-                merged = {**generation.get("settings", {}), **dict(value.pop("settings") or {})}
-                generation["settings"] = {key: item for key, item in merged.items() if item is not None}
+                incoming = dict(value.pop("settings") or {})
+                merged = {**generation.get("settings", {}), **incoming}
+                generation["settings"] = {k: item for k, item in merged.items() if item is not None}
+                if "audio_guide" in incoming:
+                    shot.pop("invalid_audio_guide", None)
             generation.update(value)
         elif key == "status" and value not in SHOT_STATUSES:
             raise OperationError(f"Shot status must be one of {', '.join(SHOT_STATUSES)}.")
@@ -1132,7 +1235,7 @@ def _add_take(shot: dict[str, Any], take: dict[str, Any], by: str, choose: bool 
     return record
 
 
-def apply_ops(doc: dict[str, Any], ops: list[dict[str, Any]], *, by: str = "user", base_revision: int | None = None) -> list[dict[str, Any]]:
+def apply_ops(doc: dict[str, Any], ops: list[dict[str, Any]], *, by: str = "user", base_revision: int | None = None, resolve=None) -> list[dict[str, Any]]:
     """Apply operations in order (all or none) and return what each produced. by is "user", "deepy" or "system"."""
     work = copy.deepcopy(doc)
     revision = work["revision"] + 1
@@ -1143,7 +1246,9 @@ def apply_ops(doc: dict[str, Any], ops: list[dict[str, Any]], *, by: str = "user
         handler = _OPS.get(name)
         if handler is None:
             raise OperationError(f"Unknown operation {name!r}. Known: {', '.join(sorted(_OPS))}.")
-        results.append(handler(work, op, by, revision, base_revision) or {})
+        args = (work, op, by, revision, base_revision)
+        result = handler(*args, resolve=resolve) if handler is _op_brief else handler(*args)
+        results.append(result or {})
     if not any(op.get("op") in ("restore_version", "bring_back") for op in ops):  # those put back an exact state
         if results and any(shot["takes"] for shot in work["shots"]) and any(op.get("op") in ("add_shots", "remove_shot", "add_take") or (op.get("op") == "update_shot" and {"duration_s", "included", "chosen_take"} & set(op.get("fields") or {})) for op in ops):
             asked = {op["shot"] for op in ops if op.get("op") == "update_shot" and "duration_s" in (op.get("fields") or {})} | {shot for result in results for shot in result.get("shots", [])}
@@ -1162,7 +1267,117 @@ def apply_ops(doc: dict[str, Any], ops: list[dict[str, Any]], *, by: str = "user
     return results
 
 
-def _op_brief(doc, op, by, revision, base_revision):
+_SONG_SLICE_NAME = re.compile(r"-\d+\.\d+-\d+\.\d+\.wav$", re.IGNORECASE)
+
+
+def _norm_rel_path(path: Any) -> str:
+    return str(path or "").replace("\\", "/").strip()
+
+
+def _same_audio_ref(guide: Any, rel_path: Any, *, resolve=None) -> bool:
+    """Match a stored path, its output alias or its resolved location."""
+    norm = _norm_rel_path(guide).casefold()
+    rel = _norm_rel_path(rel_path).casefold()
+    if not norm or not rel:
+        return False
+    if norm == rel or (rel.startswith("media/") and norm == "@outputs/" + rel[len("media/"):]):
+        return True
+    if resolve is not None:
+        try:
+            left, right = resolve(guide), resolve(rel_path)
+            return bool(left and right and os.path.normcase(str(Path(left).resolve())) == os.path.normcase(str(Path(right).resolve())))
+        except (OSError, ValueError, RuntimeError):
+            pass
+    return False
+
+
+def _strip_post_suffixes(stem: str) -> str:
+    """Strip SeedVC / audio post-processing suffixes such as _post or _post(3) from a filename stem."""
+    return re.sub(r"(?:_post(?:\(\d+\))?)+$", "", stem, flags=re.IGNORECASE)
+
+
+def is_slice_audio_path(path: Any) -> bool:
+    """Whether `path` is a Showrunner-cached audio_slice file (excluding joined/padded/prefixed dialogue files)."""
+    norm = _norm_rel_path(path).casefold()
+    if not norm:
+        return False
+    in_slices = (
+        norm.startswith("media/slices/")
+        or "/media/slices/" in norm
+        or norm.startswith("@outputs/slices/")
+        or norm.startswith("slices/")
+    )
+    if not in_slices:
+        return False
+    name = Path(norm).name
+    if name.startswith("lines-") or "-to-" in name or "-then-" in name:
+        return False
+    return bool(_SONG_SLICE_NAME.search(name))
+
+
+def _in_song_location(norm_lower: str) -> bool:
+    """Whether a normalized lowercase path lives where production songs live (media/ or media/uploads/ or @outputs/)."""
+    if "/" not in norm_lower:
+        return False
+    parent = norm_lower.rsplit("/", 1)[0]
+    return parent in ("media", "media/uploads", "@outputs", "@outputs/uploads") or parent.endswith(("/media", "/media/uploads"))
+
+
+def is_stale_song_guide(doc: dict[str, Any], guide: Any, *, include_slices: bool = True, resolve=None) -> bool:
+    """Whether a guide is a known previous song or a cached excerpt of a known song source."""
+    song = _norm_rel_path((doc.get("brief") or {}).get("song"))
+    norm = _norm_rel_path(guide)
+    if not song or not norm or _same_audio_ref(guide, song, resolve=resolve):
+        return False
+    former_songs = [
+        _norm_rel_path(item["path"]) for item in doc.get("bin", [])
+        if item.get("path") and "(former voice)" in str(item.get("name") or "").casefold()
+    ]
+    if any(_same_audio_ref(guide, former, resolve=resolve) for former in former_songs):
+        return True
+    if include_slices and is_slice_audio_path(norm):
+        cached = Path(norm)
+        source_stem = _SONG_SLICE_NAME.sub("", cached.name).casefold()
+        sources = [path for path in (song, *former_songs) if Path(path).stem.casefold() == source_stem]
+        if not sources:
+            return False
+        if cached.parent.name.casefold() == "slices":
+            if cached.is_absolute() and (
+                resolve is None or not _same_audio_ref(str(cached.parent), "media/slices", resolve=resolve)
+            ):
+                return False
+            # The old flat cache encoded the source stem but no file identity.
+            return not any(
+                item.get("path") and Path(_norm_rel_path(item["path"])).stem.casefold() == source_stem
+                and not any(_same_audio_ref(item["path"], source, resolve=resolve) for source in sources)
+                for item in doc.get("bin", [])
+            )
+        if resolve is None:
+            return False
+        from .media import cache_key
+        for source in sources:
+            try:
+                path = resolve(source)
+                if path and cache_key(path) == cached.parent.name.casefold():
+                    return True
+            except (OSError, ValueError):
+                continue
+        return False
+    if _in_song_location(norm.casefold()):
+        candidate = Path(norm)
+        if candidate.is_absolute() and (
+            resolve is None or not any(_same_audio_ref(str(candidate.parent), path, resolve=resolve) for path in ("media", "media/uploads"))
+        ):
+            return False
+        song_stem, guide_stem = Path(song).stem.casefold(), candidate.stem.casefold()
+        if song_stem and guide_stem and song_stem != guide_stem:
+            song_base, guide_base = _strip_post_suffixes(song_stem), _strip_post_suffixes(guide_stem)
+            if song_base and song_base == guide_base and (song_base != song_stem or guide_base != guide_stem):
+                return True
+    return False
+
+
+def _op_brief(doc, op, by, revision, base_revision, *, resolve=None):
     fields = dict(op.get("fields") or {})
     unknown = set(fields) - BRIEF_FIELDS
     if unknown:
@@ -1176,8 +1391,10 @@ def _op_brief(doc, op, by, revision, base_revision):
     if old_song and fields.get("song") and fields["song"] != old_song:
         for shot in doc["shots"]:
             settings = shot["generation"]["settings"]
-            if settings.get("audio_guide") == old_song and (shot["audio_slice"] or doc["edit"]["audio_mode"] in ("song", "mix")):
-                settings["audio_guide"] = fields["song"]
+            guide = settings.get("audio_guide")
+            if guide and (shot["audio_slice"] or doc["edit"]["audio_mode"] in ("song", "mix")):
+                if _same_audio_ref(guide, old_song, resolve=resolve) or is_stale_song_guide(doc, guide, include_slices=bool(shot["audio_slice"]), resolve=resolve):
+                    settings["audio_guide"] = fields["song"]
     doc["brief"].update(copy.deepcopy(fields))
     normalize(doc)
 
@@ -1374,6 +1591,8 @@ def _op_split_shot(doc, op, by, revision, base_revision):
         start, end = shot.get("audio_part") or [0.0, None]
         fields["audio_part"], shot["audio_part"] = [round(start + at, 3), end], [start, round(start + at, 3)]
     second = _new_shot(doc, fields, by, revision)
+    from . import director_mode as _director_mode
+    _director_mode.split_shot_tracks(shot, second, at, by=by)
     shot["duration_s"], shot["end_on"] = round(at, 3), None
     settings.pop("image_end", None)
     doc["shots"].insert(doc["shots"].index(shot) + 1, second)
@@ -1846,3 +2065,7 @@ _OPS = {"heard": _op_heard, "remake": _op_remake, "brief": _op_brief, "style": _
         "director": _op_director, "line_audio": _op_line_audio, "bring_back": _op_bring_back, "restore_version": _op_restore_version, "outline": _op_outline, "add_overlay": _op_add_overlay, "update_overlay": _op_update_overlay,
         "remove_overlay": _op_remove_overlay, "deliverable": _op_deliverable, "budget": _op_budget, "audio": _op_audio, "lyrics": _op_lyrics, "review": _op_review, "bin_add": _op_bin_add, "bin_remove": _op_bin_remove,
         "bin_to_take": _op_bin_to_take, "bin_to_track": _op_bin_to_track, "bin_to_shot": _op_bin_to_shot}
+
+
+from . import director_mode as _director_mode  # noqa: E402
+_OPS.update(_director_mode.OPS)

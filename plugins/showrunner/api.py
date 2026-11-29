@@ -50,6 +50,25 @@ class DirectorRequest(BaseModel):
     message: str = ""
     shots: list[str] = Field(default_factory=list)
     new_version: bool = True  # False: the task ends without assembling, the user makes the next version
+    scope: dict[str, Any] | None = None
+    lip_sync: bool = False
+
+
+class PromptApplyRequest(BaseModel):
+    token: str
+
+
+class PackageRequest(BaseModel):
+    token: str
+    shots: list[str] | None = None
+    handoff: bool = False
+    retry: bool = False
+
+
+class PackageReviewRequest(BaseModel):
+    token: str
+    step: str
+    accept: bool
 
 
 class SongVoiceRequest(BaseModel):
@@ -109,6 +128,23 @@ class Steer(BaseModel):
 class UpscaleRequest(BaseModel):
     process: str  # one of /api/upscalers' ids
     multiplier: float | None = None  # one of its multipliers, when it offers some
+
+
+class PrevisGenerateRequest(BaseModel):
+    slot: str = "storyboard"
+    prompt: str = Field(default="", max_length=4000)
+    tier: str | None = None
+
+
+class PrevisPromoteRequest(BaseModel):
+    slot: str
+    replace: bool = False
+
+
+class PrevisFromShotRequest(BaseModel):
+    slot: str = "start_keyframe"
+    source_shot: str | None = None
+    at: str = "end"
 
 
 def create_app(showrunner, *, title: str = "Showrunner") -> FastAPI:
@@ -204,6 +240,26 @@ def create_app(showrunner, *, title: str = "Showrunner") -> FastAPI:
     @app.post("/api/productions/{production_id}/ops")
     def operate(production_id: str, request: Operations):
         target = production(production_id)
+        promote_ops = [op for op in request.ops if isinstance(op, dict) and op.get("op") == "promote_previs_keyframe"]
+        if promote_ops:
+            import copy
+            with target.lock:
+                simulated = copy.deepcopy(target.doc)
+                # Simulate the entire batch in one native apply_ops call so song/trim finalization matches target.apply exactly.
+                sim_results = model.apply_ops(simulated, request.ops, by="user", base_revision=request.base_revision, resolve=target.resolve)
+                checks: dict[tuple[str, str], set[str]] = {}
+                for op, result in zip(request.ops, sim_results):
+                    if op.get("op") != "promote_previs_keyframe":
+                        continue
+                    promoted_path = result["path"]
+                    for shot in simulated["shots"]:
+                        value = (shot["generation"].get("settings") or {}).get(result["target_key"])
+                        if shot["id"] == result["shot"] or value == promoted_path or (isinstance(value, list) and promoted_path in value):
+                            checks.setdefault((shot["id"], result["slot"]), set()).add(promoted_path)
+                for (sid, slot), paths in checks.items():
+                    showrunner.validate_promote_previs(target, simulated, sid, slot, promoted_paths=paths)
+                results = target.apply(request.ops, by="user", base_revision=request.base_revision)
+            return {"results": results, "doc": target.snapshot()}
         results = target.apply(request.ops, by="user", base_revision=request.base_revision)
         return {"results": results, "doc": target.snapshot()}
 
@@ -366,7 +422,108 @@ def create_app(showrunner, *, title: str = "Showrunner") -> FastAPI:
     @app.post("/api/productions/{production_id}/director")
     def direct(production_id: str, request: DirectorRequest):
         production(production_id)
-        return showrunner.director.start(production_id, request.task, request.message, request.shots, request.new_version)
+        return showrunner.director.start(production_id, request.task, request.message, request.shots, request.new_version, scope=request.scope, lip_sync=request.lip_sync)
+
+    @app.get("/api/productions/{production_id}/director/validate")
+    def director_validate(production_id: str, shot: str | None = None):
+        production(production_id)
+        return showrunner.director_validation(production_id, shot_id=shot)
+
+    @app.get("/api/productions/{production_id}/director/context")
+    def director_context(production_id: str, scope: str = "project", scene: str | None = None, shot: str | None = None, beat: str | None = None):
+        production(production_id)
+        return showrunner.director_context(production_id, scope=scope, scene_id=scene, shot_id=shot, beat_id=beat)
+
+    @app.get("/api/productions/{production_id}/director/prompt/{shot_id}")
+    def preview_director_prompt(production_id: str, shot_id: str):
+        production(production_id)
+        return showrunner.packages.prompt(production_id, shot_id)
+
+    @app.post("/api/productions/{production_id}/director/prompt/{shot_id}")
+    def apply_director_prompt(production_id: str, shot_id: str, request: PromptApplyRequest):
+        production(production_id)
+        return {"doc": showrunner.packages.apply_prompt(production_id, shot_id, request.token)}
+
+    @app.get("/api/productions/{production_id}/director/package/preview")
+    def preview_package(production_id: str, shots: str | None = None):
+        production(production_id)
+        return showrunner.packages.preview(production_id, shots.split(",") if shots else None)
+
+    @app.get("/api/productions/{production_id}/director/package")
+    def package_status(production_id: str):
+        production(production_id)
+        return showrunner.packages.status(production_id)
+
+    @app.post("/api/productions/{production_id}/director/package/approve")
+    def approve_package(production_id: str, request: PackageRequest):
+        production(production_id)
+        return showrunner.packages.approve(production_id, request.token, request.shots)
+
+    @app.post("/api/productions/{production_id}/director/package/run")
+    def run_package(production_id: str, request: PackageRequest):
+        production(production_id)
+        return showrunner.packages.run(production_id, request.token, handoff=request.handoff, retry=request.retry)
+
+    @app.post("/api/productions/{production_id}/director/package/pause")
+    def pause_package(production_id: str, request: PackageRequest):
+        production(production_id)
+        return showrunner.packages.cancel(production_id, request.token)
+
+    @app.post("/api/productions/{production_id}/director/package/review")
+    def review_package(production_id: str, request: PackageReviewRequest):
+        production(production_id)
+        return showrunner.packages.review(production_id, request.token, request.step, request.accept)
+
+    @app.get("/api/productions/{production_id}/director/references")
+    def director_references(production_id: str, shot: str | None = None):
+        production(production_id)
+        return showrunner.director_references(production_id, shot_id=shot)
+
+    @app.post("/api/productions/{production_id}/shots/{shot_id}/previs/generate")
+    async def generate_previs(production_id: str, shot_id: str, request: PrevisGenerateRequest):
+        production(production_id)
+        return await run_in_threadpool(showrunner.generate_previs, production_id, shot_id, slot=request.slot, prompt=request.prompt, tier=request.tier)
+
+    @app.post("/api/productions/{production_id}/shots/{shot_id}/previs/upload")
+    async def upload_previs(production_id: str, shot_id: str, file: UploadFile = File(...), slot: str = Form("storyboard"), prompt: str = Form("")):
+        production(production_id)
+        suffix = Path(file.filename or "image.png").suffix or ".png"
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp:
+            temp_path = Path(temp.name)
+            shutil.copyfileobj(file.file, temp)
+        try:
+            return await run_in_threadpool(showrunner.upload_previs, production_id, shot_id, slot, file.filename or f"previs{suffix}", temp_path, prompt)
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+    @app.post("/api/productions/{production_id}/shots/{shot_id}/previs/promote")
+    def promote_previs(production_id: str, shot_id: str, request: PrevisPromoteRequest):
+        production(production_id)
+        return showrunner.promote_previs(production_id, shot_id, request.slot, replace=request.replace)
+
+    @app.post("/api/productions/{production_id}/shots/{shot_id}/previs/from-shot")
+    async def previs_from_shot(production_id: str, shot_id: str, request: PrevisFromShotRequest):
+        production(production_id)
+        return await run_in_threadpool(
+            showrunner.previs_from_shot,
+            production_id,
+            shot_id,
+            slot=request.slot,
+            source_shot_id=request.source_shot,
+            at=request.at,
+        )
+
+    @app.post("/api/productions/{production_id}/proposals/{proposal_id}/accept")
+    def accept_proposal(production_id: str, proposal_id: str):
+        target = production(production_id)
+        results = target.apply([{"op": "proposal_accept", "proposal": proposal_id}], by="user")
+        return {"results": results, "doc": target.snapshot()}
+
+    @app.post("/api/productions/{production_id}/proposals/{proposal_id}/reject")
+    def reject_proposal(production_id: str, proposal_id: str):
+        target = production(production_id)
+        results = target.apply([{"op": "proposal_reject", "proposal": proposal_id}], by="user")
+        return {"results": results, "doc": target.snapshot()}
 
     @app.post("/api/productions/{production_id}/director/steer")
     def steer(production_id: str, request: Steer):

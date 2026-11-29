@@ -77,7 +77,7 @@ class Production:
     def __init__(self, store: "ProductionStore", folder: Path):
         self.store, self.folder = store, folder
         self.lock = threading.RLock()
-        self.doc = model.normalize(json.loads((folder / DOCUMENT).read_text(encoding="utf-8")))
+        self.doc = model.normalize(json.loads((folder / DOCUMENT).read_text(encoding="utf-8")), resolve=self.resolve)
         self.doc["id"] = folder.name
         for shot in self.doc["shots"]:  # takes recorded before their settings were kept relative
             for take in shot["takes"]:
@@ -108,12 +108,12 @@ class Production:
         if path is None or not path.is_file():
             raise model.OperationError("This version was assembled before versions kept their state, and the undo history no longer holds it.")
         doc = json.loads(path.read_text(encoding="utf-8"))
-        return model.normalize(doc.get("doc", doc) if "ops" in doc else doc)
+        return model.normalize(doc.get("doc", doc) if "ops" in doc else doc, resolve=self.resolve)
 
     def apply(self, ops: list[dict[str, Any]], *, by: str = "user", base_revision: int | None = None, record: bool = True) -> list[dict[str, Any]]:
         with self.lock:
             previous = copy.deepcopy(self.doc)
-            results = model.apply_ops(self.doc, ops, by=by, base_revision=base_revision)
+            results = model.apply_ops(self.doc, ops, by=by, base_revision=base_revision, resolve=self.resolve)
             if record:
                 _write_json(self.folder / "history" / f"{previous['revision']:06d}.json", {"by": by, "ops": [op.get("op") for op in ops], "doc": previous})
                 self._trim_history()
@@ -143,7 +143,7 @@ class Production:
             files[-1].unlink()
             self.undone = {"by": entry.get("by"), "ops": entry.get("ops", [])}  # what the page tells the user it undid
             self._redo.append(copy.deepcopy(self.doc))
-            restored = model.normalize(entry["doc"])
+            restored = model.normalize(entry["doc"], resolve=self.resolve)
             restored["revision"], restored["id"], restored["director"] = self.doc["revision"] + 1, self.id, self.doc["director"]
             self.doc = restored
             self.save()
@@ -217,6 +217,13 @@ class Production:
                 paths += [*member.get("images", []), member.get("master"), member.get("voice")]
             for shot in doc["shots"]:
                 paths += [take.get("path") for take in shot["takes"]]
+                previs = shot.get("previs") or {}
+                if isinstance(previs, dict):
+                    for slot in ("storyboard", "start_keyframe", "end_keyframe"):
+                        entry = previs.get(slot)
+                        if isinstance(entry, dict) and entry.get("path"):
+                            paths.append(entry["path"])
+            paths += [clip.get("path") for clip in (doc.get("director_package") or {}).get("clips", {}).values()]
             paths += [item.get("path") for item in doc["deliverables"]] + [item.get("path") for item in doc.get("bin", [])]
             paths += [track.get("path") for track in doc["edit"].get("audio_tracks", [])]
         return {str(self.resolve(path).resolve()) for path in paths if path}
@@ -285,7 +292,7 @@ class ProductionStore:
                 shutil.copy2(saved, copy_.folder / item["snapshot"])
         with copy_.lock:
             doc.update(id=copy_.id, title=copy_.doc["title"], director={"state": "idle"}, created=model.now(), updated=model.now(), archived=False)
-            copy_.doc = model.normalize(doc)
+            copy_.doc = model.normalize(doc, resolve=copy_.resolve)
             copy_.save()
         self.publish({"type": "productions"})
         return copy_
@@ -329,7 +336,7 @@ class ProductionStore:
                         shutil.copyfileobj(source, out, 1 << 20)
                 with production.lock:
                     doc.update(id=production.id, title=production.doc["title"], director={"state": "idle"}, created=model.now(), updated=model.now(), archived=False)
-                    production.doc = model.normalize(doc)
+                    production.doc = model.normalize(doc, resolve=production.resolve)
                     production.save()
             except Exception:  # a broken file leaves no half production behind
                 with self._lock:

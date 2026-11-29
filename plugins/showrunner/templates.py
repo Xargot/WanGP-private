@@ -126,7 +126,11 @@ def chosen(doc: dict[str, Any], catalog: list[dict[str, Any]]) -> dict[str, str]
 
 def named(doc: dict[str, Any]) -> list[str]:
     """The templates a production names (its picks and its shots'): the catalog keeps listing a custom one that Deepy's settings dropped."""
-    return [*(doc["brief"].get("templates") or {}).values(), *(shot["generation"].get("template") for shot in doc["shots"])]
+    return [
+        *(doc["brief"].get("templates") or {}).values(),
+        *(shot["generation"].get("template") for shot in doc["shots"]),
+        *((shot["generation"].get("settings") or {}).get("template") for shot in doc["shots"] if (shot["generation"].get("settings") or {}).get("template")),
+    ]
 
 
 def effective(doc: dict[str, Any], catalog: list[dict[str, Any]]) -> dict[str, str]:
@@ -345,10 +349,18 @@ def with_song_retake_prompt(doc: dict[str, Any], shot: dict[str, Any], prompt: s
     return prompt
 
 
+def render_template(doc: dict[str, Any], shot: dict[str, Any], catalog: list[dict[str, Any]]) -> str:
+    """Resolve the saved override first, then the shot or production default."""
+    generation = shot["generation"]
+    settings = generation.get("settings") or {}
+    if "template" in settings:
+        return settings["template"]
+    template = generation.get("template") or "gen_video"
+    return (template_for(doc, shot, catalog) or template) if template == "gen_video" else template
+
+
 def shot_entry(doc: dict[str, Any], shot: dict[str, Any], catalog: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """The template a shot renders with: one left on gen_video, nobody's choice, takes the brief's Models for what it shows and says."""
-    template = shot["generation"].get("template")
-    return resolve(catalog, template == "gen_video" and template_for(doc, shot, catalog) or template)
+    return resolve(catalog, render_template(doc, shot, catalog))
 
 
 def rules_in_use(doc: dict[str, Any], catalog: list[dict[str, Any]], rules: dict[str, str]) -> dict[str, str]:
@@ -469,14 +481,64 @@ def _photo_purpose(shot: dict[str, Any]) -> tuple[str | None, bool]:
     return None, False
 
 
-def _can_pair_photos(entry: dict[str, Any], shot: dict[str, Any], settings: dict[str, Any], mode: str) -> bool:
+def _scheduler_model_def(entry: dict[str, Any]) -> dict[str, Any]:
+    """Minimal model_def view for WanGP's native frame_scheduler helpers."""
+    minimum, step, fps = entry["take_frames"]
+    defaults = dict(entry.get("sliding_window_defaults") or {})
+    if entry.get("longest_frames") and "window_default" not in defaults:
+        defaults["window_default"] = entry["longest_frames"]
+    if entry.get("window_max") and "window_max" not in defaults:
+        defaults["window_max"] = entry["window_max"]
+    if entry.get("overlap") and "overlap_default" not in defaults:
+        defaults["overlap_default"] = entry["overlap"]
+    return {
+        "fps": fps,
+        "frames_minimum": minimum,
+        "frames_steps": step,
+        "latent_size": entry.get("latent_size") or step,
+        "frames_offset": entry.get("reference_frame_offset", 1),
+        "sliding_window": bool(entry.get("sliding_window", bool(entry.get("longest_frames")))),
+        "sliding_window_defaults": defaults,
+        "image_end_frame_position": bool(entry.get("image_end_frame_position", False)),
+        "frame_scheduler_output_policy": entry.get("frame_scheduler_output_policy"),
+    }
+
+
+def continuation_overlap(entry: dict[str, Any], settings: dict[str, Any]) -> int:
+    """The overlap frames a continuing shot shares with the shot before it, resolved on its model's scheduler grid."""
+    raw = settings.get("sliding_window_overlap")
+    requested = int(raw if raw not in (None, "", 0) else (entry.get("overlap") or 0))
+    if requested <= 0 or not entry.get("take_frames"):
+        return requested
+    from shared.utils.frame_scheduler import generation_window_sizes
+
+    model_def = _scheduler_model_def(entry)
+    defaults = model_def["sliding_window_defaults"]
+    _, overlap, _ = generation_window_sizes(model_def, 0, requested, 0)
+    if defaults.get("overlap_max") is not None:
+        overlap = min(overlap, int(defaults["overlap_max"]))
+    return int(overlap)
+
+
+def continuation_video_length(doc: dict[str, Any], shot: dict[str, Any], entry: dict[str, Any]) -> int:
+    """The frame count render preparation asks WanGP for when continuing the previous shot."""
+    first, step, fps = entry["take_frames"]
+    length = math.ceil(model.take_length(doc, shot) * fps) + 1
+    return max(first, first + -(-max(0, length - first) // step) * step)
+
+
+def _can_pair_photos(entry: dict[str, Any], shot: dict[str, Any], settings: dict[str, Any], mode: str,
+                     *, doc: dict[str, Any] | None = None, allow_continues: bool = False) -> bool:
     """Extra numbered photos require a stable picture order and an image-only reference budget."""
-    if not entry.get("reference_picture_tag") or mode != "I" or any(
-        shot.get(key) for key in ("start_from", "end_on", "continues")
-    ) or any(settings.get(key) for key in ("image_start", "image_end", "video_source", "video_guide", "video_guide2", "video_guide3", "frames_positions")):
+    continuing = bool(shot.get("continues"))
+    if (not entry.get("reference_picture_tag") or mode != "I"
+            or (continuing and (not allow_continues or "V" not in str(entry.get("frames") or "")))
+            or any(shot.get(key) for key in ("start_from", "end_on"))
+            or any(settings.get(key) for key in ("image_start", "image_end", "video_guide", "video_guide2", "video_guide3", "frames_positions"))
+            or (settings.get("video_source") and not continuing)):
         return False
     from shared.api import apply_video_length_duration
-    from shared.utils.frame_scheduler import fit_video_length, floor_frame_count, has_slash_commands
+    from shared.utils.frame_scheduler import default_generation_windows, fit_video_length, floor_frame_count, generation_window_sizes, has_slash_commands
     from shared.utils.prompt_parser import normalize_multi_prompts_mode, split_prompt_units
 
     prompt_mode = normalize_multi_prompts_mode(settings.get("multi_prompts_gen_type", entry.get("reference_prompt_mode")), "FG")
@@ -489,11 +551,40 @@ def _can_pair_photos(entry: dict[str, Any], shot: dict[str, Any], settings: dict
         offset = entry.get("reference_frame_offset", 1)
         window = int(settings.get("sliding_window_size") or entry["longest_frames"])
         window = min(window, int(entry.get("window_max") or window))
+        if continuing:
+            shared = continuation_overlap(entry, settings)
+            if shared <= 0:
+                return False
+            model_def = _scheduler_model_def(entry)
+            discard = int(settings.get("sliding_window_discard_last_frames") or 0)
+            window_size, overlap, discard = generation_window_sizes(model_def, window, shared, discard)
+            if window_size <= model_def["latent_size"] or overlap <= 0:
+                return False
+            if doc is not None:
+                length = fit_video_length(continuation_video_length(doc, shot, entry), minimum, step, offset)
+            elif settings.get("video_source") and settings.get("video_length") is not None:
+                length = fit_video_length(int(settings["video_length"]), minimum, step, offset)
+            else:
+                return False
+            if not model_def["sliding_window"]:
+                return length <= window_size
+            windows = default_generation_windows(
+                model_def,
+                total_frames=length,
+                window_size=window_size,
+                overlap=overlap,
+                discard=discard,
+                available_overlap=shared,
+                has_source=True,
+                output_frame_policy=model_def.get("frame_scheduler_output_policy"),
+            )
+            return len(windows) == 1
+        window_size = floor_frame_count(window, minimum, step, offset)
         if settings.get("duration_seconds") is not None:
             settings = {**settings, "video_length": f"{settings['duration_seconds']}s"}
         apply_video_length_duration(settings, {"fps": fps, "frames_minimum": minimum, "frames_steps": step, "frames_offset": offset})
         length = fit_video_length(int(settings["video_length"]), minimum, step, offset)
-        return length <= floor_frame_count(window, minimum, step, offset)
+        return length <= window_size
     except (KeyError, TypeError, ValueError, OverflowError):
         return False
 
@@ -502,6 +593,12 @@ def cast_reference_plan(doc: dict[str, Any], shot: dict[str, Any], entry: dict[s
     """The auto-filled reference list, in submission order. An explicit list takes precedence."""
     settings = (shot["generation"].get("settings") or {})
     if not entry or not entry["refs"] or entry["task"] in EDIT_TASKS or settings.get("image_refs"):
+        return []
+    # When a video shot already anchors its opening and/or closing frame on a real scene picture
+    # and the model does not strictly require separate reference images, skip auto-attaching plain
+    # studio cast cutouts: they clash with the anchored scene and shift <Picture N> numbering.
+    has_frame_anchor = bool(settings.get("image_start") or shot.get("start_from") or settings.get("image_end") or shot.get("end_on"))
+    if entry["task"] in VIDEO_TASKS and has_frame_anchor and not entry.get("requires_image_refs"):
         return []
     shown = model.pictured_cast(doc, shot)
     legacy = [CastPhoto(member, path) for member, path in shown]
@@ -548,7 +645,7 @@ def pinned_cast_photos(doc, shot, entry, settings):
     mode = settings.get("video_prompt_type", (entry or {}).get("reference_video_mode"))
     if (not entry or not entry["refs"] or entry["task"] not in VIDEO_TASKS or shot.get("source_range")
             or settings.get("model_type") not in (None, entry.get("model_type"))
-            or not _can_pair_photos(entry, shot, settings, mode)):
+            or not _can_pair_photos(entry, shot, settings, mode, doc=doc, allow_continues=True)):
         raise ValueError("Pinned cast photos need a compatible numbered image-reference model and one render window.")
     members = {member["id"]: member for member in doc["cast"] if member["id"] in shot["cast"]}
     if not isinstance(pins, dict) or not set(pins) <= members.keys():
@@ -569,7 +666,7 @@ def pinned_cast_photos(doc, shot, entry, settings):
     return photos
 
 
-def with_cast_photo_bindings(prompt: str, photos: list[CastPhoto], entry: dict[str, Any], *, pinned=False) -> str:
+def with_cast_photo_bindings(prompt: str, photos: list[CastPhoto], entry: dict[str, Any], *, pinned=False, start_index: int = 1) -> str:
     """Keep existing picture numbers and identify an appended picture as the same person."""
     tag = entry.get("reference_picture_tag")
     if not tag or not prompt:
@@ -580,11 +677,11 @@ def with_cast_photo_bindings(prompt: str, photos: list[CastPhoto], entry: dict[s
     bindings = [
         f"{tag.format(index=photo.same_as)} and {tag.format(index=index)} show the same person, "
         f"{photo.member.get('name') or photo.member['id']}. {tag.format(index=index)} shows their outfit and build."
-        for index, photo in enumerate(photos, start=1) if photo.same_as is not None
+        for index, photo in enumerate(photos, start=start_index) if photo.same_as is not None
     ]
     if pinned:
         bindings = [f"{tag.format(index=index)} shows {photo.member.get('name') or photo.member['id']}."
-                    for index, photo in enumerate(photos, start=1)]
+                    for index, photo in enumerate(photos, start=start_index)]
     if not bindings:
         return prompt
     description = " ".join(bindings)
@@ -632,7 +729,11 @@ def lint(doc: dict[str, Any], catalog: list[dict[str, Any]], shot_ids: list[str]
     picks, user = effective(doc, catalog), chosen(doc, catalog)
     warnings = []
     for shot in doc["shots"]:
-        if shot_ids is not None and shot["id"] not in shot_ids or shot.get("locked"):
+        if shot_ids is not None and shot["id"] not in shot_ids:
+            continue
+        if issue := model.audio_guide_issue(shot):
+            warnings.append(issue)
+        if shot.get("locked"):
             continue
         entry = resolve(catalog, shot["generation"].get("template"))
         if entry is None:

@@ -97,7 +97,7 @@ def _performs_vocals(doc, shot, take):
     if VOCALS.search(intent) or VOCALS.search(prompt):
         return True
     # Visual redos can omit the vocal cue even though the same song drives the shot.
-    for prior in shot["takes"]:
+    for prior in shot.get("takes") or []:
         if prior["id"] == take["id"]:
             break
         settings = prior.get("settings") or {}
@@ -107,7 +107,7 @@ def _performs_vocals(doc, shot, take):
     return False
 
 
-def inspect_song(ctx, source, doc, shot, take, vocal_stem):
+def inspect_song(ctx, source, doc, shot, take, vocal_stem, *, clip_offset=0.0):
     if not _performs_vocals(doc, shot, take):
         return {}
     if not shot.get("audio_slice"):
@@ -124,7 +124,7 @@ def inspect_song(ctx, source, doc, shot, take, vocal_stem):
     cue = offset + start
     checked = {}
     if placement := next((item for item in model.timeline(doc) if item["shot"] == shot["id"]), None):
-        edit_at = placement["start_s"] + float(doc["edit"].get("song_start_s") or 0.0)
+        edit_at = placement["start_s"] + clip_offset + float(doc["edit"].get("song_start_s") or 0.0)
         delta = edit_at - cue
         if abs(delta) > 0.1:
             direction = "later" if delta > 0 else "earlier"

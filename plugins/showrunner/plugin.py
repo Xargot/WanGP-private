@@ -137,9 +137,8 @@ class WanGPHost:
         payload = transcription.transcribe_media(str(path), timestamp_type="word", language=language, condition_on_previous_text=False)
         return [(word["word"], word["start"], word["end"]) for segment in payload["segments"] for word in segment.get("words", []) if word["start"] is not None and word["end"] is not None]
 
-    def submit_generation(self, settings: dict, workspace: str, on_progress=None):
-        """settings may name a Deepy template ("task/name"), as the shots' do: they start from its settings, as with wangp_generate (whose
-        expansion lives inside the MCP server): the template's example prompts dropped, the shot's keys over it, custom_settings merged."""
+    def expand_generation(self, settings: dict, workspace: str) -> dict:
+        """Expand the same native template for preview, validation, and generation."""
         session = self._client().web_session(workspace)
         if settings.get("template"):
             from shared.mcp.server import _deepy_template_settings
@@ -149,7 +148,16 @@ class WanGPHost:
             if isinstance(base.get("custom_settings"), dict) and isinstance(settings.get("custom_settings"), dict):
                 merged["custom_settings"] = {**base["custom_settings"], **settings["custom_settings"]}
             settings = merged
-        return session.submit_task(settings, callbacks=_Progress(on_progress))
+        return settings
+
+    def validate_package_generation(self, settings: dict, workspace: str) -> None:
+        from shared.mcp.preflight import validate_declared_settings
+        session = self._client().web_session(workspace)
+        validate_declared_settings(session, settings, lambda value, key: value)
+
+    def submit_generation(self, settings: dict, workspace: str, on_progress=None):
+        settings = self.expand_generation(settings, workspace) if settings.get("template") else settings
+        return self._client().web_session(workspace).submit_task(settings, callbacks=_Progress(on_progress))
 
     def prompt_guide(self, model_type: str) -> str:
         """How a model's prompts are written, for an agent (its sections, how it names references): its agent prompt help, "" when it has none."""
@@ -217,16 +225,34 @@ class WanGPHost:
                 if task in EDIT_TASKS and not model_def.get("video_edit"):  # a remake's shots take painted frames and pins: only a model made for that (Viggle Remake) is offered
                     continue
                 refs = str((preset if task in (*VIDEO_TASKS, *EDIT_TASKS, "edit_image") else {}).get("video_prompt_type") or "")  # image edits take the cast's pictures too
+                ref_choices = (model_def.get("image_ref_choices") or {}).get("choices") or []
+                ref_choice_vals = [str(item[1] if isinstance(item, (list, tuple)) and len(item) > 1 else item) for item in ref_choices]
+                requires_image_refs = bool(
+                    model_def.get("one_image_ref_needed")
+                    or model_def.get("at_least_one_image_ref_needed")
+                    or (ref_choice_vals and all("I" in val for val in ref_choice_vals))
+                )
                 catalog.append({"task": task, "category": tool_settings.TOOL_DISPLAY_NAMES[task], "name": variant, "label": label, "default": variant == default,
                                 "model_type": preset.get("model_type"), "refs": "I" in refs, "audio": "A" in str(video.get("audio_prompt_type") or ""),
+                                "frame_modes": model_def.get("image_prompt_types_allowed"),
+                                "audio_mode": video.get("audio_prompt_type"),
+                                "resolution_budget": resolutions.resolution_budget(model_def) if video else None,
+                                "resolution_choices": model_def.get("resolution_choices"),
+                                "camera_control": model_def.get("camera_control"),
+                                "pose_control": model_def.get("pose_control"),
+                                "negative_prompt": "negative_prompt" in preset,
+                                "maximum_frames": model_def.get("frames_maximum"),
                                 "video_edit": model_def.get("video_edit"), "needs_mask": task in EDIT_TASKS and "A" in refs,  # what a remake must prepare for it
                                 "pixels": resolutions.resolution_budget(model_def)["default"] if task in EDIT_TASKS else None,
                                 "soundtrack": soundtrack_choice(model_def),  # "" when its model cannot follow an audio_guide kept as the soundtrack
                                 "spoken_line": model_def.get("spoken_line_prompt"),  # how its model takes a line to voice, written in its prompt
                                 "swap_prompt": model_def.get("character_swap_prompt"),  # the sentences its model was trained on to replace people, filled by the frame painter
                                 "reference_image_limit": 1 if model_def.get("one_image_ref_only") else model_def.get("reference_image_limit"),
+                                "requires_image_refs": requires_image_refs,
                                 "reference_picture_tag": model_def.get("reference_picture_tag"),
                                 "reference_video_mode": refs,
+                                "reference_video_enabled": model_def.get("reference_video_enabled"),
+                                "video_guide_label": model_def.get("video_guide_label"),
                                 "reference_prompt_mode": preset.get("multi_prompts_gen_type", "FG"),
                                 "reference_frame_offset": model_def.get("frames_offset", 1),
                                 "sized_by_ref": "K" in refs,  # its output takes the first reference's size, not the production's format
@@ -235,6 +261,10 @@ class WanGPHost:
                                 "longest_frames": video.get("sliding_window_size") or (model_def.get("sliding_window_defaults") or {}).get("window_default"),  # the longest take of one window: past it, WanGP generates a second one
                                 "sliding_window": bool(model_def.get("sliding_window")),  # its model continues a take past one window
                                 "window_max": (model_def.get("sliding_window_defaults") or {}).get("window_max"),  # the longest one window can be
+                                "sliding_window_defaults": dict(model_def.get("sliding_window_defaults") or {}),
+                                "latent_size": model_def.get("latent_size"),
+                                "image_end_frame_position": bool(model_def.get("image_end_frame_position", False)),
+                                "frame_scheduler_output_policy": model_def.get("frame_scheduler_output_policy"),
                                 # what its model starts or ends a video on: S a start picture, E an end picture, V the end of another video it continues
                                 "frames": "".join(letter for letter in "SEV" if letter in str(model_def.get("image_prompt_types_allowed") or "") and (letter != "V" or model_def.get("video_continuation"))),
                                 "overlap": video.get("sliding_window_overlap") or (model_def.get("sliding_window_defaults") or {}).get("overlap_default") or 1})  # the frames a continuation shares with the video it continues

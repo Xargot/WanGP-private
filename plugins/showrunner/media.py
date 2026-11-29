@@ -27,6 +27,24 @@ def kind_of(path: str | Path) -> str | None:
     return "image" if suffix in IMAGE_EXTENSIONS else "video" if suffix in VIDEO_EXTENSIONS else "audio" if suffix in AUDIO_EXTENSIONS else None
 
 
+def verify_image(path: str | Path) -> tuple[int, int]:
+    """Verify `path` contains valid, decodable image bytes via Pillow and return (width, height)."""
+    from PIL import Image, UnidentifiedImageError
+
+    file_path = Path(path)
+    try:
+        with Image.open(file_path) as image:
+            image.verify()
+        with Image.open(file_path) as image:
+            image.load()
+            width, height = image.size
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError) as error:
+        raise ValueError(f"File is not a valid image ({error}).") from None
+    if width <= 0 or height <= 0:
+        raise ValueError("File is not a valid image (empty dimensions).")
+    return int(width), int(height)
+
+
 def _run(arguments: list[str], **kwargs) -> subprocess.CompletedProcess:
     try:
         return subprocess.run(arguments, capture_output=True, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), **kwargs)
@@ -192,6 +210,36 @@ def video_window(path: str | Path, start: int, frames: int, fps: float, out_fold
         _run([ffmpeg(), "-y", "-v", "error", *inputs, "-filter_complex", f"[0:v]trim=end_frame={frames},setpts=PTS-STARTPTS{held}{scale}[picture]", "-map", "[picture]", "-map", "1:a?", "-frames:v", str(frames),
               "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p", "-r", f"{fps:.6f}", "-c:a", "aac", "-b:a", "256k", str(making)])
         os.replace(making, out)
+    return out
+
+
+def join_package_clips(paths: list[Path], folder: Path) -> Path:
+    """Join the exact non-overlap spans of already accepted clips into a single take."""
+    facts = [probe(path) for path in paths]
+    shape = {(item["width"], item["height"], item["fps"]) for item in facts}
+    if len(shape) != 1:
+        raise ValueError("The accepted clips have mismatched dimensions or frame rates.")
+    with_audio = any(item["has_audio"] for item in facts)
+    folder.mkdir(parents=True, exist_ok=True)
+    out = folder / f"shot-{uuid.uuid4().hex[:12]}.mp4"
+    chains, pairs = [], []
+    for i, item in enumerate(facts):
+        chains.append(f"[{i}:v]setpts=PTS-STARTPTS[v{i}]")
+        pairs.append(f"[v{i}]")
+        if with_audio:
+            duration = item["duration_s"]
+            src = f"[{i}:a]aresample=48000,aformat=channel_layouts=stereo,apad" if item["has_audio"] else "anullsrc=r=48000:cl=stereo"
+            chains.append(f"{src},atrim=duration={duration:.6f},asetpts=PTS-STARTPTS[a{i}]")
+            pairs.append(f"[a{i}]")
+    filters = ";".join([*chains, f"{''.join(pairs)}concat=n={len(paths)}:v=1:a={int(with_audio)}[video]" + ("[audio]" if with_audio else "")])
+    inputs = [arg for path in paths for arg in ("-i", str(path))]
+    try:
+        _run([ffmpeg(), "-y", "-v", "error", *inputs, "-filter_complex", filters, "-map", "[video]",
+              *(["-map", "[audio]", "-c:a", "aac", "-b:a", "256k"] if with_audio else []),
+              "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out)])
+    except Exception:
+        out.unlink(missing_ok=True)
+        raise
     return out
 
 

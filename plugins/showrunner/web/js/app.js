@@ -10,6 +10,7 @@ import { mountStoryboard, toShoot, visible as onBoard } from './storyboard.js';
 import { mountTimeline } from './timeline.js';
 import { mountCast } from './cast.js';
 import { mountDeliver } from './deliver.js';
+import { mountDirectorView } from './director_view.js';
 import { mountInspector } from './inspector.js';
 import { mountDirector } from './director.js';
 import { mountConversation } from './conversation.js';
@@ -19,14 +20,16 @@ const params = new URLSearchParams(location.search);
 export const state = {
   embedded: params.has('embedded'), catalog: [], directorInfo: { available: false }, kinds: [], aspects: [],
   pid: null, doc: null, view: 'storyboard', side: 'inspector', sideOpen: dockOpen(), deepyTab: false,
-  selection: new Set(), focus: null, live: { text: '', tools: [], status: null, progress: null, running: false, task: null },
+  selection: new Set(), focus: null, directorScope: null, live: { text: '', tools: [], status: null, progress: null, running: false, task: null },
   renders: {}, filter: 'all', shootTier: localStorage.getItem('sr.tier') === 'final' ? 'final' : 'draft', cardWidth: +(localStorage.getItem('sr.card') || 250), binOpen: localStorage.getItem('sr.bin') !== '0',
 };
-const VIEWS = { brief: ['Brief', 'brief', mountBrief], storyboard: ['Board', 'grid', mountStoryboard], timeline: ['Timeline', 'timeline', mountTimeline], cast: ['Cast', 'users', mountCast], deliver: ['Deliver', 'download', mountDeliver] };
+const VIEWS = { brief: ['Brief', 'brief', mountBrief], director: ['Director', 'clapper', mountDirectorView], storyboard: ['Board', 'grid', mountStoryboard], timeline: ['Timeline', 'timeline', mountTimeline], cast: ['Cast', 'users', mountCast], deliver: ['Deliver', 'download', mountDeliver] };
 const UNDONE = { add_take: 'a new take', update_shot: 'a shot edit', verdict: 'a verdict', add_shots: 'new shots', replace_plan: 'the plan', remove_shot: 'a deletion',
   move_shots: 'a move', reorder: 'a move', remove_take: 'a removed take', brief: 'a brief edit', add_cast: 'a new cast member', update_cast: 'a cast edit',
   remove_cast: 'a cast removal', edit: 'a sound edit', add_overlay: 'a text', update_overlay: 'a text edit', remove_overlay: 'a text deletion', style: 'a style edit',
-  outline: 'the outline', deliverable: 'an export', bin_add: 'a bin import', bin_remove: 'a bin removal', bin_to_take: 'a take from the bin', bin_to_track: 'a sound from the bin',stage: 'a stage change' };
+  outline: 'the outline', deliverable: 'an export', bin_add: 'a bin import', bin_remove: 'a bin removal', bin_to_take: 'a take from the bin', bin_to_track: 'a sound from the bin', stage: 'a stage change',
+  director_autonomy: 'an autonomy change', bible_upsert: 'a bible edit', bible_remove: 'a bible removal', scene_upsert: 'a scene edit', scene_remove: 'a scene removal',
+  shot_tracks: 'a shot timeline edit', shot_previs: 'a previs image', promote_previs_keyframe: 'a promoted keyframe', director_apply_prompt: 'an applied prompt', proposal_stage: 'a staged proposal', proposal_accept: 'an accepted proposal', proposal_reject: 'a rejected proposal' };
 const GUIDE_PAGES = { home: 'Quick Start', brief: 'Starting a Production', storyboard: 'Reviewing and Changing the Plan', timeline: 'The Timeline', cast: 'The Cast', deliver: 'Delivering' };
 const STAGES = [['brief', 'Brief'], ['planning', 'Plan'], ['review', 'Review'], ['shooting', 'Shoot'], ['editing', 'Edit'], ['delivered', 'Deliver']];
 // What each stage's button opens: its view, on the Board the shots of that step, and its tooltip
@@ -71,6 +74,7 @@ export const actions = {
   },
   refreshTopbar() { renderTopbar(); },
   refreshDirector() { director?.update(state.doc); renderTopbar(); },  // what it says about the user's turn changed without a new document
+  applyDoc(doc) { if (doc) setDoc(doc); },
   select(shotId, { additive = false, range = false, open = true, keep = false } = {}) {
     const ids = mounted?.visibleIds?.() || state.doc?.shots.map(shot => shot.id) || [];  // a range covers the shots on screen only
     if (range && state.focus) {
@@ -88,9 +92,9 @@ export const actions = {
     renderSide();
     mounted?.selection?.();
   },
-  async direct(task, message = '', shots = [], { show = false, newVersion = true } = {}) {  // show: the user just asked for it and wants to see it taken up, even with a shot open
+  async direct(task, message = '', shots = [], { show = false, newVersion = true, scope = null, lipSync = false } = {}) {  // show: the user just asked for it and wants to see it taken up, even with a shot open
     try {
-      const status = await api.direct(state.pid, task, message, shots, newVersion);
+      const status = await api.direct(state.pid, task, message, shots, newVersion, scope, lipSync);
       state.directorBaseline = structuredClone(state.doc);
       state.live = { text: '', tools: [], status: null, progress: null, running: true, task, summary: null };
       if (show || !(state.side === 'inspector' && state.selection.size)) state.side = 'director';  // a shot being looked at stays in view
@@ -213,7 +217,7 @@ export const actions = {
 };
 
 function setDoc(doc) {
-  if (!doc || doc.id !== state.pid) return;
+  if (!doc || doc.id !== state.pid || doc === state.doc) return;
   if (state.doc && doc.revision < state.doc.revision) return;
   if (state.doc && doc.revision === state.doc.revision && JSON.stringify(doc) === JSON.stringify(state.doc)) return;  // a catch-up that found nothing new redraws nothing (no flash when the tab comes back)
   const first = !state.doc;
